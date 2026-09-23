@@ -17,6 +17,7 @@ import javax.net.ssl.TrustManagerFactory;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
+import org.springframework.boot.io.ApplicationResourceLoader;
 import org.springframework.core.ParameterizedTypeReference;
 import org.springframework.core.io.Resource;
 import org.springframework.core.io.ResourceLoader;
@@ -55,7 +56,16 @@ public class OtelOAuth2TokenServiceImpl implements OtelOAuth2TokenService {
     private final String clientSecret;
     private final String truststoreLocation;
     private final String truststorePassword;
-    private final ResourceLoader resourceLoader;
+
+    /**
+     * Resolves truststoreLocation the same way Spring Boot's own SSL bundles resolve their
+     * {@code location} properties (e.g. {@code OTEL_TRUSTSTORE_LOCATION}): a bare absolute path
+     * with no {@code classpath:}/{@code file:} prefix is treated as a filesystem path, not a
+     * classpath resource. The generic, injected {@link ResourceLoader} (the application context
+     * itself) does the opposite for bare paths, which silently breaks this property when reusing
+     * the same unprefixed value as an existing truststore location.
+     */
+    private static final ResourceLoader RESOURCE_LOADER = new ApplicationResourceLoader();
 
     /**
      * Constructs the OtelOAuth2TokenServiceImpl.
@@ -63,26 +73,23 @@ public class OtelOAuth2TokenServiceImpl implements OtelOAuth2TokenService {
      * @param tokenUri the Keycloak token endpoint URI
      * @param clientId the OAuth2 client identifier (dpn-service-client)
      * @param clientSecret the OAuth2 client secret
-     * @param truststoreLocation Spring resource location (e.g. classpath:/file:) of a PKCS12
-     *     truststore to trust Keycloak's TLS certificate; blank means "use the JVM default
-     *     trust store" (the previous behaviour), for environments where Keycloak's cert is
-     *     already publicly trusted or otherwise present in cacerts
+     * @param truststoreLocation resource location (e.g. classpath:/file:/a bare absolute path) of
+     *     a PKCS12 truststore to trust Keycloak's TLS certificate; blank means "use the JVM
+     *     default trust store" (the previous behaviour), for environments where Keycloak's cert
+     *     is already publicly trusted or otherwise present in cacerts
      * @param truststorePassword password for the truststore above
-     * @param resourceLoader resolves truststoreLocation to a readable {@link Resource}
      */
     public OtelOAuth2TokenServiceImpl(
             @Value("${application.otel.oauth2.token-uri}") String tokenUri,
             @Value("${application.otel.oauth2.client-id}") String clientId,
             @Value("${application.otel.oauth2.client-secret}") String clientSecret,
             @Value("${application.otel.oauth2.truststore-location:}") String truststoreLocation,
-            @Value("${application.otel.oauth2.truststore-password:}") String truststorePassword,
-            ResourceLoader resourceLoader) {
+            @Value("${application.otel.oauth2.truststore-password:}") String truststorePassword) {
         this.tokenUri = tokenUri;
         this.clientId = clientId;
         this.clientSecret = clientSecret;
         this.truststoreLocation = truststoreLocation;
         this.truststorePassword = truststorePassword;
-        this.resourceLoader = resourceLoader;
     }
 
     /**
@@ -152,7 +159,7 @@ public class OtelOAuth2TokenServiceImpl implements OtelOAuth2TokenService {
     private SSLContext buildTruststoreSslContext() {
         try {
             KeyStore trustStore = KeyStore.getInstance("PKCS12");
-            Resource resource = resourceLoader.getResource(truststoreLocation);
+            Resource resource = RESOURCE_LOADER.getResource(truststoreLocation);
             try (InputStream inputStream = resource.getInputStream()) {
                 trustStore.load(
                         inputStream, truststorePassword == null ? null : truststorePassword.toCharArray());

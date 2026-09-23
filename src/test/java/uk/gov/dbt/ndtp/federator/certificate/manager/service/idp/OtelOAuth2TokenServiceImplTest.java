@@ -34,7 +34,6 @@ import org.junit.jupiter.api.extension.ExtendWith;
 import org.junit.jupiter.api.io.TempDir;
 import org.mockito.junit.jupiter.MockitoExtension;
 import org.springframework.core.ParameterizedTypeReference;
-import org.springframework.core.io.DefaultResourceLoader;
 import org.springframework.http.MediaType;
 import org.springframework.util.MultiValueMap;
 import org.springframework.web.client.RestClient;
@@ -62,7 +61,7 @@ class OtelOAuth2TokenServiceImplTest {
 
         OtelOAuth2TokenServiceImpl service =
                 new OtelOAuth2TokenServiceImpl(
-                        "https://example/token", "dpn-service-client", "secret", "", "", new DefaultResourceLoader());
+                        "https://example/token", "dpn-service-client", "secret", "", "");
         service = spy(service);
         doReturn(restClient).when(service).buildRestClient();
 
@@ -87,7 +86,7 @@ class OtelOAuth2TokenServiceImplTest {
 
         OtelOAuth2TokenServiceImpl service =
                 new OtelOAuth2TokenServiceImpl(
-                        "https://example/token", "dpn-service-client", "secret", "", "", new DefaultResourceLoader());
+                        "https://example/token", "dpn-service-client", "secret", "", "");
         service = spy(service);
         doReturn(restClient).when(service).buildRestClient();
 
@@ -109,7 +108,7 @@ class OtelOAuth2TokenServiceImplTest {
 
         OtelOAuth2TokenServiceImpl service =
                 new OtelOAuth2TokenServiceImpl(
-                        "https://example/token", "dpn-service-client", "secret", "", "", new DefaultResourceLoader());
+                        "https://example/token", "dpn-service-client", "secret", "", "");
         service = spy(service);
         doReturn(restClient).when(service).buildRestClient();
 
@@ -131,7 +130,7 @@ class OtelOAuth2TokenServiceImplTest {
 
         OtelOAuth2TokenServiceImpl service =
                 new OtelOAuth2TokenServiceImpl(
-                        "https://example/token", "dpn-service-client", "secret", "", "", new DefaultResourceLoader());
+                        "https://example/token", "dpn-service-client", "secret", "", "");
         service = spy(service);
         doReturn(restClient).when(service).buildRestClient();
 
@@ -150,8 +149,7 @@ class OtelOAuth2TokenServiceImplTest {
                         "dpn-service-client",
                         "my-secret",
                         "",
-                        "",
-                        new DefaultResourceLoader());
+                        "");
         service = spy(service);
 
         org.mockito.ArgumentCaptor<MultiValueMap<String, String>> bodyCaptor =
@@ -196,7 +194,7 @@ class OtelOAuth2TokenServiceImplTest {
 
         OtelOAuth2TokenServiceImpl service =
                 new OtelOAuth2TokenServiceImpl(
-                        "https://example/token", "dpn-service-client", "secret", "", "", new DefaultResourceLoader());
+                        "https://example/token", "dpn-service-client", "secret", "", "");
         service = spy(service);
         doReturn(restClient).when(service).buildRestClient();
 
@@ -223,7 +221,7 @@ class OtelOAuth2TokenServiceImplTest {
 
         OtelOAuth2TokenServiceImpl service =
                 new OtelOAuth2TokenServiceImpl(
-                        "https://example/token", "dpn-service-client", "secret", "", "", new DefaultResourceLoader());
+                        "https://example/token", "dpn-service-client", "secret", "", "");
         service = spy(service);
         doReturn(restClient).when(service).buildRestClient();
 
@@ -234,7 +232,7 @@ class OtelOAuth2TokenServiceImplTest {
     @Test
     void buildRestClient_returnsRestClient_whenTruststoreLocationBlank() {
         OtelOAuth2TokenServiceImpl service = new OtelOAuth2TokenServiceImpl(
-                "https://example/token", "dpn-service-client", "secret", "", "", new DefaultResourceLoader());
+                "https://example/token", "dpn-service-client", "secret", "", "");
 
         assertNotNull(service.buildRestClient());
     }
@@ -249,8 +247,22 @@ class OtelOAuth2TokenServiceImplTest {
                 "dpn-service-client",
                 "secret",
                 "file:" + truststorePath,
-                "changeit",
-                new DefaultResourceLoader());
+                "changeit");
+
+        assertNotNull(service.buildRestClient());
+    }
+
+    @Test
+    void buildRestClient_buildsSuccessfully_whenTruststoreLocationIsBareAbsolutePath(@TempDir Path tempDir)
+            throws Exception {
+        Path truststorePath = tempDir.resolve("truststore.p12");
+        writeSelfSignedTruststore(truststorePath, "changeit");
+
+        // No "file:"/"classpath:" prefix - matches how existing OTEL_TRUSTSTORE_LOCATION values
+        // (e.g. "/app/truststore/truststore.jks") are configured in the Helm chart. Must resolve
+        // as a filesystem path, not a classpath lookup.
+        OtelOAuth2TokenServiceImpl service = new OtelOAuth2TokenServiceImpl(
+                "https://example/token", "dpn-service-client", "secret", truststorePath.toString(), "changeit");
 
         assertNotNull(service.buildRestClient());
     }
@@ -262,8 +274,7 @@ class OtelOAuth2TokenServiceImplTest {
                 "dpn-service-client",
                 "secret",
                 "file:/does/not/exist-truststore.p12",
-                "changeit",
-                new DefaultResourceLoader());
+                "changeit");
 
         assertThrows(OAuth2TokenException.class, service::buildRestClient);
     }
