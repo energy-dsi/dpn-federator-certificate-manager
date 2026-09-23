@@ -24,15 +24,18 @@ public class CacheConfig {
 
     public static final String TOKEN_CACHE = "tokenCache";
 
+    /** Separate cache for the dpn-service-client OTEL OAuth2 token - see OtelTokenCacheServiceImpl. */
+    public static final String OTEL_TOKEN_CACHE = "otelTokenCache";
+
     /**
      * Configures the CacheManager using Caffeine.
-     * Sets up the "tokenCache" with specific eviction and size policies.
+     * Sets up the "tokenCache" and "otelTokenCache" caches with specific eviction and size policies.
      *
      * @return the configured CacheManager
      */
     @Bean
     public CacheManager cacheManager() {
-        CaffeineCacheManager cacheManager = new CaffeineCacheManager(TOKEN_CACHE);
+        CaffeineCacheManager cacheManager = new CaffeineCacheManager(TOKEN_CACHE, OTEL_TOKEN_CACHE);
         cacheManager.setCaffeine(
                 Caffeine.newBuilder().expireAfterWrite(1, TimeUnit.HOURS).maximumSize(10));
         return cacheManager;
