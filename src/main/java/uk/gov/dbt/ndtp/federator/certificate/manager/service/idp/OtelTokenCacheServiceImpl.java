@@ -15,15 +15,21 @@ import uk.gov.dbt.ndtp.federator.certificate.manager.exception.OAuth2TokenExcept
 
 /**
  * Service for caching and managing the lifecycle of the dpn-service-client OAuth2 access token
- * used to authenticate OTLP export. Mirrors {@link TokenCacheServiceImpl} exactly, but keyed
- * off a separate cache ({@link CacheConfig#OTEL_TOKEN_CACHE}) so the two token lifecycles
- * never interfere with each other.
+ * used to authenticate OTLP export, keyed off a separate cache ({@link
+ * CacheConfig#OTEL_TOKEN_CACHE}) so it never interferes with {@link TokenCacheServiceImpl}'s
+ * Management Node token.
+ *
+ * <p>Unlike {@link TokenCacheServiceImpl} (which proactively refreshes ahead of a fixed expiry
+ * margin), this cache relies purely on Caffeine's variable per-entry expiry ({@code
+ * CacheConfig#OTEL_TOKEN_EXPIRY}), which evicts the entry at exactly the instant the token itself
+ * expires. This mirrors how dpn-federator-gateway caches the same dpn-service-client token as a
+ * Redis key whose TTL is the raw {@code expires_in} - a cache miss (natural eviction, or nothing
+ * cached yet) is what triggers a fresh fetch; there's no separate "nearing expiry" check here.
  */
 @Slf4j
 @Service
 public class OtelTokenCacheServiceImpl implements OtelTokenCacheService {
 
-    private static final long REFRESH_BEFORE_EXPIRY_SECONDS = 300; // 5 minutes
     private static final String CACHE_KEY = "currentToken";
 
     private final OtelOAuth2TokenService tokenService;
@@ -57,8 +63,8 @@ public class OtelTokenCacheServiceImpl implements OtelTokenCacheService {
         }
 
         TokenResponse tokenResponse = cache.get(CACHE_KEY, TokenResponse.class);
-        if (tokenResponse == null || tokenResponse.expiresWithin(REFRESH_BEFORE_EXPIRY_SECONDS)) {
-            log.info("OTEL OAuth2 token is missing or nearing expiry, refreshing");
+        if (tokenResponse == null) {
+            log.debug("OTEL OAuth2 token not cached (missing or naturally expired), refreshing");
             return refreshToken();
         }
 
@@ -74,7 +80,7 @@ public class OtelTokenCacheServiceImpl implements OtelTokenCacheService {
      */
     @Override
     public synchronized String refreshToken() {
-        log.info("Requesting fresh OTEL OAuth2 token from server");
+        log.debug("Requesting fresh OTEL OAuth2 token from server");
         try {
             TokenResponse response = tokenService.getAccessToken();
             Cache cache = cacheManager.getCache(CacheConfig.OTEL_TOKEN_CACHE);

@@ -121,7 +121,7 @@ public class OtelOAuth2TokenServiceImpl implements OtelOAuth2TokenService {
             if (response != null && response.containsKey(ACCESS_TOKEN)) {
                 String token = (String) response.get(ACCESS_TOKEN);
                 long expiresIn = ((Number) response.getOrDefault(EXPIRES_IN, 0)).longValue();
-                log.info("Successfully retrieved OTEL OAuth2 access token, expires in {} seconds", expiresIn);
+                log.debug("Successfully retrieved OTEL OAuth2 access token, expires in {} seconds", expiresIn);
                 return new TokenResponse(token, expiresIn);
             } else {
                 log.error(

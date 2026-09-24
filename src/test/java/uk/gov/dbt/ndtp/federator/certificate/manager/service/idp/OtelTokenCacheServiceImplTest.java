@@ -75,19 +75,6 @@ class OtelTokenCacheServiceImplTest {
     }
 
     @Test
-    void getToken_refreshesWhenNearingExpiry() {
-        TokenResponse nearingExpiry = new TokenResponse("oldToken", 100); // threshold is 300
-        when(cache.get("currentToken", TokenResponse.class)).thenReturn(nearingExpiry);
-        when(tokenService.getAccessToken()).thenReturn(new TokenResponse("newToken", 600));
-
-        String token = cacheService.getToken();
-
-        assertEquals("newToken", token);
-        verify(tokenService).getAccessToken();
-        verify(cache).put(eq("currentToken"), any(TokenResponse.class));
-    }
-
-    @Test
     void refreshToken_forcesNewFetch() {
         when(tokenService.getAccessToken()).thenReturn(new TokenResponse("forcedToken", 600));
 
