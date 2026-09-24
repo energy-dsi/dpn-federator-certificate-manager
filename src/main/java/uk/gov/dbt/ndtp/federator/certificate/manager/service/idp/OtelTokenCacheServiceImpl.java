@@ -7,6 +7,7 @@
 package uk.gov.dbt.ndtp.federator.certificate.manager.service.idp;
 
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.cache.Cache;
 import org.springframework.cache.CacheManager;
 import org.springframework.stereotype.Service;
@@ -25,9 +26,15 @@ import uk.gov.dbt.ndtp.federator.certificate.manager.exception.OAuth2TokenExcept
  * expires. This mirrors how dpn-federator-gateway caches the same dpn-service-client token as a
  * Redis key whose TTL is the raw {@code expires_in} - a cache miss (natural eviction, or nothing
  * cached yet) is what triggers a fresh fetch; there's no separate "nearing expiry" check here.
+ *
+ * <p>Gated by the same {@code application.otel.oauth2.enabled} property as {@link
+ * OtelOAuth2TokenServiceImpl} (its only dependency) and {@code OtelOAuthExportConfig} (its only
+ * consumer) - without this, disabling the feature would still try to create this bean, which
+ * would fail to autowire {@link OtelOAuth2TokenService} since that bean wouldn't exist.
  */
 @Slf4j
 @Service
+@ConditionalOnProperty(name = "application.otel.oauth2.enabled", havingValue = "true")
 public class OtelTokenCacheServiceImpl implements OtelTokenCacheService {
 
     private static final String CACHE_KEY = "currentToken";
