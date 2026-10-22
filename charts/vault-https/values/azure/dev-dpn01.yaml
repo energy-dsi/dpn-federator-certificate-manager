@@ -1,0 +1,18 @@
+# =============================================================================
+# Vault HTTPS — dev-dpn01 values
+# =============================================================================
+
+image:
+  repository:  "<<your specific value>>/vault"
+
+seal:
+  azureKeyVault:
+    tenantId: "<<your specific value>>"
+    clientId: "<<your specific value>>"
+    keyVaultName: "<<your specific value>>"
+    keyName: "vault-unseal-key"
+
+keyvault:
+  clientID: "<<your specific value>>"
+  name: "<<your specific value>>"
+  tenantId: "<<your specific value>>"
