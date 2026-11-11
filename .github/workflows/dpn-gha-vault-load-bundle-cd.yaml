@@ -1,0 +1,361 @@
+name: DPN CD - Vault Load Cert Bundle
+
+# =============================================================================
+# Load Cert Bundle into Vault — DPN Platform   (PART 2 of 2)
+#
+# GitHub Actions parity for the ADO 'vault-load-bundle-cd' pipeline.
+# Loads the DSM-signed client certificate bundle into the certificate-manager
+# KV paths in a running Vault, so certificate-manager can build its initial
+# keystore/truststore and self-enrol.
+#
+# ADO sourced the bundle from Library > Secure Files. GitHub has no Secure Files,
+# so the three files are provided as Actions secrets whose VALUE is the exact
+# file content (GitHub secret names can't contain '.'/'-', so underscores):
+#   BOOTSTRAP_KEY     <- contents of bootstrap.key        (private key)
+#                        (previously named VAULT_KEY - set it again under the new name)
+#   CERTIFICATE_PEM   <- contents of certificate.pem  (signed cert)
+#   CA_CHAIN_PEM      <- contents of ca-chain.pem     (CA chain)
+#     e.g.  gh secret set BOOTSTRAP_KEY --env <env>-<cluster> < bootstrap.key
+#
+# The Vault root token is read at runtime from the cloud secrets backend
+# (VAULT-TOKEN on Azure Key Vault, dpn/<environment>-<cluster>/vault-https/VAULT_TOKEN
+# on AWS Secrets Manager) — the same object dpn-vault-https-cd (VaultInit) stores
+# it under. Never hardcoded.
+#
+# Prerequisites:
+#   1. vault-https deployed + unsealed in the target cluster.
+#   2. Root token in the secrets backend as 'VAULT-TOKEN' (Azure) or
+#      dpn/<environment>-<cluster>/vault-https/VAULT_TOKEN (AWS).
+#   3. KV v2 enabled at 'pki-client'.
+#   4. The three bundle Actions secrets set for this environment.
+#
+# Writes (read back by certificate-manager via VaultSecretProvider):
+#   pki-client/node-net/client/{keypair,certificate,ca-chain}
+#
+# GCP is a future plan — not yet implemented.
+# =============================================================================
+
+on:
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: "Select Environment"
+        required: true
+        default: "test"
+        type: choice
+        options:
+          - dev
+          - test
+
+      cluster:
+        description: "Target DPN Cluster"
+        required: true
+        default: "dpn01"
+        type: choice
+        options:
+          - dpn01
+          - dpn02
+
+      cloud:
+        description: "Target Cloud Provider"
+        required: true
+        default: "aws"
+        type: choice
+        options:
+          - azure
+          - aws
+          - gcp
+
+env:
+  PARAMETERS_FILE: .github/config/${{ inputs.cloud }}/${{ inputs.environment }}-${{ inputs.cluster }}.json
+  LOAD_SCRIPT: scripts/load-bootstrap-bundle.sh
+  VAULT_FULL_NAME: dpn-vault-https
+  VAULT_TOKEN_SECRET_NAME: VAULT-TOKEN
+  KV_MOUNT: pki-client
+  KV_BASE: node-net/client
+  HUB_ROLE_ARN: <<your specific value>>
+
+permissions:
+  id-token: write
+  contents: read
+
+jobs:
+  load-bundle:
+    name: Load cert bundle into Vault
+    runs-on: [self-hosted, vmss]
+    environment: ${{ inputs.cloud }}-${{ inputs.environment }}-${{ inputs.cluster }}
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Applied Parameters
+        shell: bash
+        run: |
+          echo "environment=${{ inputs.environment }}"
+          echo "cluster=${{ inputs.cluster }}"
+          echo "cloud=${{ inputs.cloud }}"
+
+      - name: Read Deployment Config
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          if [ ! -f "${PARAMETERS_FILE}" ]; then
+            echo "ERROR: ${PARAMETERS_FILE} not found!"
+            exit 1
+          fi
+
+          echo "Loading config from ${PARAMETERS_FILE}"
+          for key in $(jq -r 'keys_unsorted[]' "${PARAMETERS_FILE}"); do
+            value=$(jq -r ".\"$key\"" "${PARAMETERS_FILE}")
+            echo "${key}=${value}" >> "$GITHUB_ENV"
+            echo "Set ${key}"
+          done
+
+      - name: Validate Bundle Secrets
+        shell: bash
+        env:
+          BOOTSTRAP_KEY: ${{ secrets.BOOTSTRAP_KEY }}
+          CERTIFICATE_PEM: ${{ secrets.CERTIFICATE_PEM }}
+          CA_CHAIN_PEM: ${{ secrets.CA_CHAIN_PEM }}
+        run: |
+          set -euo pipefail
+          missing=0
+          for name in BOOTSTRAP_KEY CERTIFICATE_PEM CA_CHAIN_PEM; do
+            eval "val=\${$name:-}"
+            if [ -z "${val:-}" ]; then
+              echo "::error::Missing Actions secret for $name"
+              if [ "$name" = "BOOTSTRAP_KEY" ]; then
+                echo "::error::BOOTSTRAP_KEY was previously named VAULT_KEY - set it again under the new name."
+              fi
+              missing=1
+            fi
+          done
+          [ "$missing" -eq 0 ] || exit 1
+          echo "All three bundle secrets are present."
+
+      - name: Cloud Login
+        uses: ./.github/actions/cloud-login
+        with:
+          cloud: ${{ inputs.cloud }}
+          azure-client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          azure-tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          aws-region: ${{ env.AWS_REGION }}
+          aws-account-id: ${{ env.AWS_ACCOUNT_ID }}
+          eks-cluster: ${{ env.EKS_CLUSTER }}
+
+      - name: EKS Context
+        if: ${{ inputs.cloud == 'aws' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          aws eks update-kubeconfig \
+            --region "$AWS_REGION" \
+            --name "$EKS_CLUSTER"
+
+          if ! timeout 30 kubectl get ns >/dev/null; then
+            echo "::error::Could not reach the EKS API server for $EKS_CLUSTER within 30s."
+            echo "::error::This is almost always a network-reachability issue (runner not routed to this cluster's VPC), not a workflow bug."
+
+            echo "::group::DEBUG - cluster describe"
+            aws eks describe-cluster --region "$AWS_REGION" --name "$EKS_CLUSTER" \
+              --query "cluster.{status:status,endpoint:endpoint,endpointPublicAccess:resourcesVpcConfig.endpointPublicAccess,endpointPrivateAccess:resourcesVpcConfig.endpointPrivateAccess,publicAccessCidrs:resourcesVpcConfig.publicAccessCidrs,vpcId:resourcesVpcConfig.vpcId}" || true
+            echo "::endgroup::"
+
+            exit 1
+          fi
+          echo "EKS context ready"
+
+      ###################################################################
+      # RESOLVE VAULT POD (cloud-agnostic)
+      ###################################################################
+      - name: Resolve Vault Pod
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          POD=$(kubectl get pod -n "$NAMESPACE" -l app="$VAULT_FULL_NAME" \
+            -o jsonpath='{.items[0].metadata.name}')
+          if [ -z "$POD" ]; then
+            echo "::error::No vault pod found (app=$VAULT_FULL_NAME) in namespace $NAMESPACE."
+            echo "::error::vault-https must be deployed before running load-bundle."
+            echo "::group::DEBUG - pods in namespace"
+            kubectl get pods -n "$NAMESPACE" -o wide || true
+            echo "::endgroup::"
+            exit 1
+          fi
+          echo "VAULT_POD=$POD" >> "$GITHUB_ENV"
+          echo "Using vault pod: $POD"
+
+      - name: Fetch Root Token from Key Vault
+        if: ${{ inputs.cloud == 'azure' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          VAULT_TOKEN=$(az keyvault secret show \
+            --vault-name "$KEY_VAULT_NAME" \
+            --name "$VAULT_TOKEN_SECRET_NAME" \
+            --query "value" -o tsv 2>/dev/null || true)
+
+          if [ -z "$VAULT_TOKEN" ]; then
+            echo "::error::$VAULT_TOKEN_SECRET_NAME not found in Key Vault $KEY_VAULT_NAME."
+            echo "::error::Run dpn-vault-https-cd (VaultInit, storeRootTokenInSecretsBackend=true) first."
+            exit 1
+          fi
+          # Mask and stash for later steps
+          echo "::add-mask::$VAULT_TOKEN"
+          echo "VAULT_TOKEN=$VAULT_TOKEN" >> "$GITHUB_ENV"
+          echo "Root token retrieved from Key Vault."
+
+      - name: Fetch Root Token from Secrets Manager (AWS)
+        if: ${{ inputs.cloud == 'aws' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          VAULT_TOKEN_SECRET="dpn/${{ inputs.environment }}-${{ inputs.cluster }}/vault-https/VAULT_TOKEN"
+
+          VAULT_TOKEN=$(aws secretsmanager get-secret-value \
+            --secret-id "$VAULT_TOKEN_SECRET" \
+            --query "SecretString" --output text 2>/dev/null || true)
+
+          if [ -z "$VAULT_TOKEN" ]; then
+            echo "::error::$VAULT_TOKEN_SECRET not found in Secrets Manager."
+            echo "::error::Run dpn-vault-https-cd (VaultInit, storeRootTokenInSecretsBackend=true) first."
+            exit 1
+          fi
+          echo "::add-mask::$VAULT_TOKEN"
+          echo "VAULT_TOKEN=$VAULT_TOKEN" >> "$GITHUB_ENV"
+          echo "Root token retrieved from Secrets Manager ($VAULT_TOKEN_SECRET)."
+
+      - name: Write Bundle to Files
+        shell: bash
+        env:
+          BOOTSTRAP_KEY: ${{ secrets.BOOTSTRAP_KEY }}
+          CERTIFICATE_PEM: ${{ secrets.CERTIFICATE_PEM }}
+          CA_CHAIN_PEM: ${{ secrets.CA_CHAIN_PEM }}
+        run: |
+          set -euo pipefail
+
+          BUNDLE_DIR="${RUNNER_TEMP}/vault-bundle"
+          mkdir -p "$BUNDLE_DIR"
+          echo "BUNDLE_DIR=${BUNDLE_DIR}" >> "$GITHUB_ENV"
+
+          # Secret values are the raw PEM file contents — write them out verbatim.
+          printf '%s\n' "$BOOTSTRAP_KEY"   > "$BUNDLE_DIR/bootstrap.key"
+          printf '%s\n' "$CERTIFICATE_PEM" > "$BUNDLE_DIR/certificate.pem"
+          printf '%s\n' "$CA_CHAIN_PEM"    > "$BUNDLE_DIR/ca-chain.pem"
+
+          echo "::group::DEBUG - bundle content checks (values are never printed)"
+          for f in bootstrap.key certificate.pem ca-chain.pem; do
+            p="$BUNDLE_DIR/$f"
+            echo "$f: lines=$(wc -l < "$p") bytes=$(wc -c < "$p") begin=$(grep -c -- '-----BEGIN' "$p" || true) end=$(grep -c -- '-----END' "$p" || true) crlf=$(grep -c $'\r' "$p" || true) literal_backslash_n=$(grep -c '\\n' "$p" || true)"
+          done
+          if grep -q 'ENCRYPTED' "$BUNDLE_DIR/bootstrap.key"; then echo "bootstrap.key: ENCRYPTED (openssl needs a passphrase)"; else echo "bootstrap.key: not encrypted"; fi
+          echo "bootstrap.key openssl: $(openssl pkey -in "$BUNDLE_DIR/bootstrap.key" -noout -text 2>&1 | head -1)"
+          echo "certificate.pem: $(openssl x509 -in "$BUNDLE_DIR/certificate.pem" -noout -subject -issuer -dates 2>&1 | tr '\n' ' ')"
+          echo "ca-chain.pem: $(grep -c -- '-----BEGIN CERTIFICATE' "$BUNDLE_DIR/ca-chain.pem" || true) certificate(s)"
+          key_hash=$(openssl pkey -in "$BUNDLE_DIR/bootstrap.key" -pubout 2>/dev/null | sha256sum | cut -c1-16 || true)
+          cert_hash=$(openssl x509 -in "$BUNDLE_DIR/certificate.pem" -noout -pubkey 2>/dev/null | sha256sum | cut -c1-16 || true)
+          echo "public key sha256 (first 16): key=$key_hash cert=$cert_hash"
+          if [ "$key_hash" = "$cert_hash" ]; then echo "key matches certificate"; else echo "::warning::key does NOT match certificate"; fi
+          echo "::endgroup::"
+
+          # Derive the public key here (the Vault container has no openssl); the
+          # keypair KV entry stores both privateKey and publicKey (per DSI docs).
+          openssl rsa -in "$BUNDLE_DIR/bootstrap.key" -pubout > "$BUNDLE_DIR/bootstrap.pub"
+
+          for f in bootstrap.key bootstrap.pub certificate.pem ca-chain.pem; do
+            [ -s "$BUNDLE_DIR/$f" ] || { echo "::error::$f is empty"; exit 1; }
+          done
+          echo "Bundle written to $BUNDLE_DIR"
+
+          echo "::group::DEBUG - bundle files on runner"
+          ls -la "$BUNDLE_DIR"
+          echo "--- bootstrap.pub fingerprint ---"
+          openssl pkey -pubin -in "$BUNDLE_DIR/bootstrap.pub" -noout -text 2>&1 | head -5
+          echo "--- certificate.pem subject/issuer ---"
+          openssl x509 -in "$BUNDLE_DIR/certificate.pem" -noout -subject -issuer -dates
+          echo "::endgroup::"
+
+      - name: Copy Bundle + Script into Vault Pod
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          kubectl cp "$BUNDLE_DIR/bootstrap.key"       "$NAMESPACE/$VAULT_POD:/tmp/bootstrap.key"
+          kubectl cp "$BUNDLE_DIR/bootstrap.pub"       "$NAMESPACE/$VAULT_POD:/tmp/bootstrap.pub"
+          kubectl cp "$BUNDLE_DIR/certificate.pem" "$NAMESPACE/$VAULT_POD:/tmp/certificate.pem"
+          kubectl cp "$BUNDLE_DIR/ca-chain.pem"    "$NAMESPACE/$VAULT_POD:/tmp/ca-chain.pem"
+          kubectl cp "$LOAD_SCRIPT"                "$NAMESPACE/$VAULT_POD:/tmp/load-bootstrap-bundle.sh"
+          echo "kubectl cp calls completed"
+
+          echo "::group::DEBUG - files inside vault pod after copy"
+          kubectl exec -n "$NAMESPACE" "$VAULT_POD" -- sh -c "ls -la /tmp/"
+          echo "::endgroup::"
+
+      - name: Delete Existing Keys in Vault
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          # Clean-slate safety step: vault kv put already fully replaces each
+          # path's data in one write (no merge with the prior version), so
+          # this isn't required for correctness — it just guarantees no stale
+          # data could persist under these paths before the fresh bundle
+          # lands. Each delete is soft (kv v2 versioned delete, not destroy)
+          # and a missing path is not an error.
+          for path in keypair certificate ca-chain; do
+            kubectl exec -n "$NAMESPACE" "$VAULT_POD" -- sh -c "
+              VAULT_ADDR=https://127.0.0.1:8200 VAULT_SKIP_VERIFY=true VAULT_TOKEN='$VAULT_TOKEN' \
+              vault kv delete '$KV_MOUNT/$KV_BASE/$path'
+            " || echo "Nothing to delete at $KV_MOUNT/$KV_BASE/$path (or delete failed) — continuing."
+          done
+
+      - name: Load Bundle into Vault
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          echo "::group::DEBUG - files inside vault pod before load"
+          kubectl exec -n "$NAMESPACE" "$VAULT_POD" -- sh -c "ls -la /tmp/"
+          echo "::endgroup::"
+
+          if ! kubectl exec -n "$NAMESPACE" "$VAULT_POD" -- sh -c "
+            tr -d '\r' < /tmp/load-bootstrap-bundle.sh > /tmp/lbb.sh &&
+            echo '--- lbb.sh copied, running with: ---' &&
+            ls -la /tmp/lbb.sh /tmp/bootstrap.key /tmp/bootstrap.pub /tmp/certificate.pem /tmp/ca-chain.pem &&
+            KEY_FILE='/tmp/bootstrap.key' PUB_FILE='/tmp/bootstrap.pub' KV_MOUNT='$KV_MOUNT' KV_BASE='$KV_BASE' VAULT_TOKEN='$VAULT_TOKEN' sh -x /tmp/lbb.sh
+          "; then
+            echo "::error::Failed to load the cert bundle into Vault (pod: $VAULT_POD)."
+            echo "::error::Common causes: Vault sealed, invalid/expired root token, KV v2 not enabled at $KV_MOUNT."
+
+            echo "::group::DEBUG - vault status"
+            kubectl exec -n "$NAMESPACE" "$VAULT_POD" -- \
+              sh -c 'VAULT_ADDR=https://127.0.0.1:8200 VAULT_SKIP_VERIFY=true vault status || true'
+            echo "::endgroup::"
+
+            exit 1
+          fi
+
+          echo "::group::DEBUG - verify what landed in Vault"
+          kubectl exec -n "$NAMESPACE" "$VAULT_POD" -- sh -c "
+            VAULT_ADDR=https://127.0.0.1:8200 VAULT_SKIP_VERIFY=true VAULT_TOKEN='$VAULT_TOKEN' \
+            vault kv get -field=publicKey '$KV_MOUNT/$KV_BASE/keypair' | head -3
+          " || echo "could not read back keypair for verification"
+          echo "::endgroup::"
+
+      - name: Cleanup Pod Temp Files
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -n "${VAULT_POD:-}" ]; then
+            kubectl exec -n "$NAMESPACE" "$VAULT_POD" -- sh -c "
+              rm -f /tmp/bootstrap.key /tmp/bootstrap.pub /tmp/certificate.pem /tmp/ca-chain.pem \
+                    /tmp/lbb.sh /tmp/load-bootstrap-bundle.sh
+            " || true
+          fi
+          echo "Bootstrap bundle load complete."

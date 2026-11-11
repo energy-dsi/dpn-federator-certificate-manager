@@ -1,0 +1,509 @@
+trigger: none
+
+# =============================================================================
+# Shared DPN — Certificate Manager CD Pipeline (N instances)
+#
+# Deploys the SHARED DPN certificate-managers (dpn-certificate-manager-02 ..
+# dpn-certificate-manager-<N>) next to the primary. The primary release
+# (dpn-certificate-manager) is NEVER touched — it is deployed by certificate-manager-cd.yaml.
+#
+# totalDpnCount = how many DPNs in total, INCLUDING the primary:
+#   2 -> primary + 02             (deploys dpn-certificate-manager-02)
+#   3 -> primary + 02, 03         (deploys dpn-certificate-manager-02, -03)
+#
+# Every shared instance needs its own overlay, layered on top of the primary file:
+#   charts/certificate-manager/values-<env>-<cluster>.yaml      (primary, base layer)
+#   charts/certificate-manager/values-<env>-<cluster>-0N.yaml   (instance 0N overlay)
+# The pipeline first checks ALL overlays 02..N exist, that each fullnameOverride is
+# dpn-certificate-manager-0N and that no <PLACEHOLDER-...> is left, and exits
+# before deploying anything if not.
+#
+# Vault wiring check (Validate, every instance, before anything deploys):
+# .pipelines/scripts/shared-dpn-wiring-check.sh inspects the rendered release and
+# fails unless instance 0N uses ONLY dpn-vault-https-0N, Key Vault
+# VAULT-APPROLE-SECRET-ID-0N / VAULT-TOKEN-0N and Secret certificate-manager-0N-secrets,
+# and its roleId equals the role_id dpn-vault-https-0N itself reports.
+#
+# Per instance 0N: talks to its own Vault (dpn-vault-https-0N) with its own AppRole
+# credential (Key Vault VAULT-APPROLE-SECRET-ID-0N -> Secret certificate-manager-0N-secrets)
+# and its organisation's DSM client id / certificate subject. Image, Key Vault,
+# truststore, tls-auth-secret and Keycloak/OTEL/DSM endpoints are shared.
+#
+# Prerequisites (same totalDpnCount): shared-vault-https-cd, shared-vault-load-bundle-cd,
+# shared-vault-approle-setup-cd, and each role-id from its artifact put into the
+# -0N values file.
+# =============================================================================
+
+parameters:
+
+  - name: ServiceConnection
+    displayName: 'ServiceConnection details'
+    type: string
+    default: 'sc-dpn-dev-001'
+    values:
+      - sc-dpn-dev-001
+      - sc-dpn-dev-002
+      - sc-dpn-test-001
+      - sc-dpn-test-002
+      - sc-dpn-pdev-ppd-001
+      - sc-dpn-ptest-ppd-001
+      - sc-dpn-puat-ppd-001
+
+  - name: environment
+    displayName: Environment Name
+    type: string
+    default: 'dev'
+    values:
+      - dev
+      - devtest
+      - test
+      - pdev
+      - ptest
+      - puat
+
+  - name: dpnCluster
+    displayName: "Target DPN Cluster (pdev/ptest/puat have only one DPN — dpn02 is disabled for those environments)"
+    type: string
+    default: "dpn01"
+    values:
+      - dpn01
+      - dpn02
+
+  - name: totalDpnCount
+    displayName: "Total DPNs INCLUDING the primary (e.g. 3 = primary + shared 02, 03). Minimum 2. Deploys shared certificate-managers 02..N only"
+    type: number
+    default: 2
+
+  - name: imageTag
+    displayName: "Image Tag (Build ID from CI pipeline)"
+    type: string
+
+variables:
+  - name: CHART_DIR
+    value: "charts/certificate-manager"
+
+  # Primary values file — base layer under every instance overlay
+  - name: VALUES_FILE
+    value: "charts/certificate-manager/values-${{ parameters.environment }}-${{ parameters.dpnCluster }}.yaml"
+
+  # Instance overlay = $(VALUES_PREFIX)-0N.yaml
+  - name: VALUES_PREFIX
+    value: "charts/certificate-manager/values-${{ parameters.environment }}-${{ parameters.dpnCluster }}"
+
+  - name: TOTAL_DPN
+    value: "${{ parameters.totalDpnCount }}"
+
+  - name: PARAMETERS_FILE
+    value: ".pipelines/azure-pipelines/config/${{ parameters.environment }}-${{ parameters.dpnCluster }}.json"
+
+  - ${{ if or(eq(parameters.environment, 'pdev'), eq(parameters.environment, 'ptest'), eq(parameters.environment, 'puat')) }}:
+    - name: APPROVAL_GROUP
+      value: dsi-ppd
+  - ${{ elseif or(eq(parameters.environment, 'devtest'), eq(parameters.environment, 'test')) }}:
+    - name: APPROVAL_GROUP
+      value: dsi-devtest
+  - ${{ else }}:
+    - name: APPROVAL_GROUP
+      value: dsi-dev
+
+# =============================================================================
+# Stage 1 — Validate (Values Check + Lint + Dry Run)
+# =============================================================================
+stages:
+
+- stage: Validate
+  displayName: "Validate [${{ parameters.environment }}-${{ parameters.dpnCluster }}] x shared 02..${{ parameters.totalDpnCount }}"
+
+  jobs:
+  - job: Validate
+    displayName: "Values Check + Helm Lint + Dry Run"
+    pool:
+      name: "<<YOUR AGENT POOL>>"
+
+    steps:
+    - checkout: self
+
+    - script: |
+        echo "Loading config from: $(PARAMETERS_FILE)"
+        for param in $(jq -r 'keys_unsorted | .[]' "$(Build.SourcesDirectory)/$(PARAMETERS_FILE)"); do
+          value=$(jq -r ".\"$param\"" "$(Build.SourcesDirectory)/$(PARAMETERS_FILE)")
+          echo "##vso[task.setvariable variable=$param]$value"
+        done
+      displayName: "Load Environment Config"
+
+    # Guard — pdev/ptest/puat only have one DPN; dpn02 is disabled for these environments
+    - script: |
+        echo "##[error]dpn02 is disabled for environment '${{ parameters.environment }}' — it has only a single DPN."
+        exit 1
+      displayName: "Block dpn02 for single-DPN environments"
+      condition: and(succeeded(), in('${{ parameters.environment }}', 'pdev', 'ptest', 'puat'), eq('${{ parameters.dpnCluster }}', 'dpn02'))
+
+    # Guard — every shared instance 02..N must have a complete values file BEFORE anything deploys
+    - script: |
+        set -uo pipefail
+        TOTAL="$(TOTAL_DPN)"
+        if ! [[ "$TOTAL" =~ ^[0-9]+$ ]] || [ "$TOTAL" -lt 2 ]; then
+          echo "##[error]totalDpnCount must be 2 or more (it counts the primary): got '$TOTAL'."
+          echo "##[error]Example: 3 = primary + shared 02, 03."
+          exit 1
+        fi
+        if [ ! -f "$(VALUES_FILE)" ]; then
+          echo "##[error]Primary values file not present: $(VALUES_FILE) — so exiting."
+          exit 1
+        fi
+        echo "Primary (base) values file : $(VALUES_FILE)"
+        echo "Shared instances requested : 02..$(printf '%02d' "$TOTAL") ($((TOTAL - 1)) instance(s))"
+
+        FAILED=0
+        for i in $(seq 2 "$TOTAL"); do
+          N=$(printf '%02d' "$i")
+          F="$(VALUES_PREFIX)-$N.yaml"
+          if [ ! -f "$F" ]; then
+            echo "##[error]Values file not present for shared DPN $N: $F"
+            FAILED=1
+            continue
+          fi
+          # A copied overlay with the wrong name would overwrite another instance.
+          NAME=$(sed -nE 's/^fullnameOverride:[[:space:]]*"?([^"[:space:]]+)"?.*/\1/p' "$F" | head -1)
+          if [ "$NAME" != "dpn-certificate-manager-$N" ]; then
+            echo "##[error]$F must set fullnameOverride: \"dpn-certificate-manager-$N\" (found '${NAME}')."
+            FAILED=1
+            continue
+          fi
+          # Overlays ship with <PLACEHOLDER-...> entries for the organisation's identity;
+          # refuse to deploy a literal placeholder. (Comment lines are ignored.)
+          if grep -vE '^[[:space:]]*#' "$F" | grep -q 'PLACEHOLDER'; then
+            echo "##[error]$F still contains <PLACEHOLDER-...> values:"
+            grep -vE '^[[:space:]]*#' "$F" | grep 'PLACEHOLDER' | sed 's/^/##[error]  /'
+            FAILED=1
+            continue
+          fi
+          echo "  [OK] shared DPN $N -> $F"
+        done
+
+        if [ "$FAILED" -ne 0 ]; then
+          echo "##[error]Shared DPN values file(s) missing or incomplete — so exiting. Nothing was deployed."
+          echo "##[error]Replace placeholders (roleId from the shared-vault-approle-setup-cd artifact, org clientId/CN/SANs) and re-run."
+          exit 1
+        fi
+      displayName: "Check Shared DPN Values Files (02..${{ parameters.totalDpnCount }})"
+
+    - task: AzureCLI@2
+      displayName: "AKS Auth + Pre-flight + Helm Lint + Dry Run (all shared instances)"
+      inputs:
+        azureSubscription: "${{ parameters.ServiceConnection }}"
+        scriptType: bash
+        scriptLocation: inlineScript
+        inlineScript: |
+          set -euo pipefail
+
+          echo "=========================================="
+          echo " INSTALL TOOLS"
+          echo "=========================================="
+          which kubelogin >/dev/null 2>&1 || az aks install-cli
+          kubelogin --version >/dev/null
+          helm version >/dev/null
+          echo "Tools ready"
+
+          echo "=========================================="
+          echo " AKS AUTH"
+          echo "=========================================="
+          az account set --subscription $(AZURE_SUBSCRIPTION_ID)
+          az aks get-credentials \
+            --resource-group $(RESOURCE_GROUP) \
+            --name $(AKS_CLUSTER) \
+            --overwrite-existing
+          kubelogin convert-kubeconfig -l azurecli
+          echo "AKS context: $(AKS_CLUSTER)"
+
+          echo "=========================================="
+          echo " CHECK tls-auth-secret EXISTS"
+          echo "=========================================="
+          # Created once per namespace by dpn-tls-cd.yaml and shared by every instance.
+          if kubectl get secret tls-auth-secret -n $(NAMESPACE) >/dev/null 2>&1; then
+            echo "  [OK]      tls-auth-secret exists in $(NAMESPACE)"
+          else
+            echo "##[error]  [MISSING] tls-auth-secret not found in $(NAMESPACE)"
+            echo "##[error] Run dpn-tls-cd against this environment first."
+            exit 1
+          fi
+
+          for i in $(seq 2 $(TOTAL_DPN)); do
+            N=$(printf '%02d' "$i")
+            echo "=========================================="
+            echo " SHARED DPN $N PRE-FLIGHT"
+            echo "=========================================="
+            # Fail here with one clear message instead of a later pod mount/login error.
+            if ! kubectl get svc dpn-vault-https-$N -n $(NAMESPACE) >/dev/null 2>&1; then
+              echo "##[error]Service dpn-vault-https-$N not found in $(NAMESPACE)."
+              echo "##[error]Run shared-vault-https-cd (and shared-vault-approle-setup-cd) with totalDpnCount >= $i first."
+              exit 1
+            fi
+            echo "  [OK] Service dpn-vault-https-$N exists"
+            if ! az keyvault secret show --vault-name $(KEY_VAULT_NAME) \
+                 --name VAULT-APPROLE-SECRET-ID-$N --query id -o tsv >/dev/null 2>&1; then
+              echo "##[error]VAULT-APPROLE-SECRET-ID-$N not found in Key Vault $(KEY_VAULT_NAME)."
+              echo "##[error]Run shared-vault-approle-setup-cd with totalDpnCount >= $i first."
+              exit 1
+            fi
+            echo "  [OK] VAULT-APPROLE-SECRET-ID-$N exists in $(KEY_VAULT_NAME)"
+
+            echo "------------------------------------------"
+            echo " HELM LINT + DRY RUN — dpn-certificate-manager-$N"
+            echo "------------------------------------------"
+            helm lint $(CHART_DIR) -f "$(VALUES_FILE)" -f "$(VALUES_PREFIX)-$N.yaml" \
+              --set image.tag="${{ parameters.imageTag }}"
+
+            helm upgrade --install dpn-certificate-manager-$N $(CHART_DIR) \
+              --namespace $(NAMESPACE) \
+              -f "$(VALUES_FILE)" \
+              -f "$(VALUES_PREFIX)-$N.yaml" \
+              --set image.tag="${{ parameters.imageTag }}" \
+              --dry-run >/dev/null
+
+            echo "------------------------------------------"
+            echo " VAULT WIRING CHECK — dpn-certificate-manager-$N -> dpn-vault-https-$N"
+            echo "------------------------------------------"
+            # Ask dpn-vault-https-$N itself for its certificate-manager role_id, so a
+            # role_id pasted from the wrong vault's artifact line is caught here.
+            VAULT_POD=$(kubectl get pod -n $(NAMESPACE) -l app=dpn-vault-https-$N \
+              -o jsonpath='{.items[0].metadata.name}')
+            VAULT_TOKEN=$(az keyvault secret show --vault-name $(KEY_VAULT_NAME) \
+              --name VAULT-TOKEN-$N --query value -o tsv 2>/dev/null || true)
+            if [ -z "$VAULT_POD" ] || [ -z "$VAULT_TOKEN" ]; then
+              echo "##[error]Cannot read the role_id from dpn-vault-https-$N (pod or VAULT-TOKEN-$N missing)."
+              exit 1
+            fi
+            echo "##vso[task.setvariable variable=VAULT_TOKEN_$N;issecret=true]$VAULT_TOKEN"
+            LIVE_ROLE_ID=$(kubectl exec -n $(NAMESPACE) "$VAULT_POD" -- sh -c \
+              "VAULT_ADDR=https://127.0.0.1:8200 VAULT_SKIP_VERIFY=true VAULT_TOKEN='$VAULT_TOKEN' vault read -field=role_id auth/approle/role/certificate-manager/role-id" 2>/dev/null || true)
+            unset VAULT_TOKEN
+            if [ -z "$LIVE_ROLE_ID" ]; then
+              echo "##[error]dpn-vault-https-$N has no certificate-manager AppRole — run shared-vault-approle-setup-cd first."
+              exit 1
+            fi
+
+            helm template dpn-certificate-manager-$N $(CHART_DIR) \
+              --namespace $(NAMESPACE) \
+              -f "$(VALUES_FILE)" \
+              -f "$(VALUES_PREFIX)-$N.yaml" \
+              --set image.tag="${{ parameters.imageTag }}" > "$(Agent.TempDirectory)/rendered-cm-$N.yaml"
+            bash .pipelines/scripts/shared-dpn-wiring-check.sh \
+              --rendered "$(Agent.TempDirectory)/rendered-cm-$N.yaml" \
+              --instance "$N" \
+              --label dpn-certificate-manager \
+              --expect-role-id "$LIVE_ROLE_ID"
+            echo "dpn-certificate-manager-$N: validation passed"
+          done
+
+          echo "Validation passed for all shared instances"
+
+# =============================================================================
+# Stage 2 — Approval (gated on the environment's approver group)
+# =============================================================================
+- stage: Approval
+  displayName: "Approval Gate"
+  dependsOn: Validate
+  condition: succeeded()
+
+  jobs:
+  - deployment: ApprovalJob
+    displayName: "Approve Shared DPN Certificate Manager Deployment"
+    environment:  "$(APPROVAL_GROUP)"
+    strategy:
+      runOnce:
+        deploy:
+          steps:
+          - script: |
+              echo "===================================================="
+              echo " APPROVAL REQUIRED BEFORE SHARED DPN DEPLOYMENT"
+              echo "===================================================="
+              echo "Environment : ${{ parameters.environment }}"
+              echo "Cluster     : ${{ parameters.dpnCluster }}"
+              echo "Total DPNs  : ${{ parameters.totalDpnCount }} (primary untouched)"
+              echo "Releases    : $(for i in $(seq 2 $(TOTAL_DPN)); do printf 'dpn-certificate-manager-%02d ' "$i"; done)"
+              echo "Image tag   : ${{ parameters.imageTag }}"
+              echo "===================================================="
+
+# =============================================================================
+# Stage 3 — Deploy
+# =============================================================================
+- stage: Deploy
+  displayName: "Deploy Shared [${{ parameters.environment }}-${{ parameters.dpnCluster }}]"
+  dependsOn:
+  - Validate
+  - Approval
+
+  condition: succeeded()
+
+  jobs:
+  - deployment: DeploySharedCertManagers
+    displayName: "Helm Upgrade --install (02..${{ parameters.totalDpnCount }})"
+    pool:
+      name: "<<YOUR AGENT POOL>>"
+    # test has no certificate-manager-test ADO environment; it deploys under the
+    # devtest environment's permissions (same dsi-devtest approver group).
+    ${{ if eq(parameters.environment, 'test') }}:
+      environment: "certificate-manager-devtest"
+    ${{ else }}:
+      environment: "certificate-manager-${{ parameters.environment }}"
+
+    strategy:
+      runOnce:
+        deploy:
+          steps:
+          - checkout: self
+
+          - script: |
+              echo "Loading config from: $(PARAMETERS_FILE)"
+              for param in $(jq -r 'keys_unsorted | .[]' "$(Build.SourcesDirectory)/$(PARAMETERS_FILE)"); do
+                value=$(jq -r ".\"$param\"" "$(Build.SourcesDirectory)/$(PARAMETERS_FILE)")
+                echo "##vso[task.setvariable variable=$param]$value"
+              done
+            displayName: "Load Environment Config"
+
+          - task: AzureCLI@2
+            displayName: "Helm Deploy Shared Certificate Managers"
+            inputs:
+              azureSubscription: "${{ parameters.ServiceConnection }}"
+              scriptType: bash
+              scriptLocation: inlineScript
+              inlineScript: |
+                set -euo pipefail
+
+                echo "=========================================="
+                echo " INSTALL TOOLS"
+                echo "=========================================="
+                which kubelogin >/dev/null 2>&1 || az aks install-cli
+                kubelogin --version >/dev/null
+                helm version >/dev/null
+
+                echo "=========================================="
+                echo " AKS AUTH"
+                echo "=========================================="
+                az account set --subscription $(AZURE_SUBSCRIPTION_ID)
+                az aks get-credentials \
+                  --resource-group $(RESOURCE_GROUP) \
+                  --name $(AKS_CLUSTER) \
+                  --overwrite-existing
+                kubelogin convert-kubeconfig -l azurecli
+
+                mkdir -p $(Build.ArtifactStagingDirectory)/deployed-digest
+
+                for i in $(seq 2 $(TOTAL_DPN)); do
+                  N=$(printf '%02d' "$i")
+                  CM_NAME="dpn-certificate-manager-$N"
+
+                  echo "=========================================="
+                  echo " DEPLOYING SHARED CERTIFICATE MANAGER $N"
+                  echo " Environment : ${{ parameters.environment }}"
+                  echo " Cluster     : ${{ parameters.dpnCluster }}"
+                  echo " AKS         : $(AKS_CLUSTER)"
+                  echo " Namespace   : $(NAMESPACE)"
+                  echo " Image tag   : ${{ parameters.imageTag }}"
+                  echo " Values      : $(VALUES_FILE) + $(VALUES_PREFIX)-$N.yaml"
+                  echo " Release     : $CM_NAME"
+                  echo "=========================================="
+
+                  helm upgrade --install $CM_NAME $(CHART_DIR) \
+                    --namespace $(NAMESPACE) \
+                    -f "$(VALUES_FILE)" \
+                    -f "$(VALUES_PREFIX)-$N.yaml" \
+                    --set image.tag="${{ parameters.imageTag }}" \
+                    --wait \
+                    --timeout 5m
+
+                  echo "------------------------------------------"
+                  echo " POST-DEPLOY STATUS + ROLLING RESTART — $CM_NAME"
+                  echo "------------------------------------------"
+                  kubectl get pods -n $(NAMESPACE) -l app=$CM_NAME -o wide
+                  kubectl rollout restart deployment/$CM_NAME -n $(NAMESPACE)
+                  kubectl rollout status  deployment/$CM_NAME -n $(NAMESPACE) --timeout=300s
+
+                  CM_DIGEST=$(kubectl get pods -n $(NAMESPACE) \
+                    -l app=$CM_NAME \
+                    -o jsonpath='{.items[0].status.containerStatuses[0].imageID}')
+
+                  if [ -z "$CM_DIGEST" ]; then
+                    echo "##[error]Could not resolve deployed $CM_NAME image digest from pod status"
+                    exit 1
+                  fi
+                  echo "$CM_NAME image digest: $CM_DIGEST"
+
+                  {
+                    echo "$CM_DIGEST"
+                    echo "component=certificate-manager"
+                    echo "instance=$N"
+                    echo "release=$CM_NAME"
+                    echo "environment=${{ parameters.environment }}"
+                    echo "dpnCluster=${{ parameters.dpnCluster }}"
+                    echo "imageTag=${{ parameters.imageTag }}"
+                  } > $(Build.ArtifactStagingDirectory)/deployed-digest/certificate-manager-$N-digest.txt
+
+                  echo "Shared certificate manager $N deployed successfully"
+                done
+
+          - task: PublishBuildArtifacts@1
+            displayName: "Publish Deployed Image Digests"
+            inputs:
+              pathToPublish: "$(Build.ArtifactStagingDirectory)/deployed-digest"
+              artifactName: "deployed-image-digest"
+
+# =============================================================================
+# Stage 4 — Verify
+# =============================================================================
+- stage: Verify
+  displayName: "Verify Shared [${{ parameters.environment }}-${{ parameters.dpnCluster }}]"
+  dependsOn: Deploy
+  condition: succeeded()
+
+  jobs:
+  - job: Verify
+    displayName: "Rollout Health Check (02..${{ parameters.totalDpnCount }})"
+    pool:
+      name: "<<YOUR AGENT POOL>>"
+
+    steps:
+    - checkout: self
+
+    - script: |
+        echo "Loading config from: $(PARAMETERS_FILE)"
+        for param in $(jq -r 'keys_unsorted | .[]' "$(Build.SourcesDirectory)/$(PARAMETERS_FILE)"); do
+          value=$(jq -r ".\"$param\"" "$(Build.SourcesDirectory)/$(PARAMETERS_FILE)")
+          echo "##vso[task.setvariable variable=$param]$value"
+        done
+      displayName: "Load Environment Config"
+
+    - task: AzureCLI@2
+      displayName: "Rollout Verification"
+      inputs:
+        azureSubscription: "${{ parameters.ServiceConnection }}"
+        scriptType: bash
+        scriptLocation: inlineScript
+        inlineScript: |
+          set -euo pipefail
+
+          which kubelogin >/dev/null 2>&1 || az aks install-cli
+          az account set --subscription $(AZURE_SUBSCRIPTION_ID)
+          az aks get-credentials \
+            --resource-group $(RESOURCE_GROUP) \
+            --name $(AKS_CLUSTER) \
+            --overwrite-existing
+          kubelogin convert-kubeconfig -l azurecli
+
+          for i in $(seq 2 $(TOTAL_DPN)); do
+            N=$(printf '%02d' "$i")
+            CM_NAME="dpn-certificate-manager-$N"
+            echo "=========================================="
+            echo " $CM_NAME — ROLLOUT / POD STATUS"
+            echo "=========================================="
+            kubectl rollout status deployment/$CM_NAME \
+              -n $(NAMESPACE) \
+              --timeout=300s
+            kubectl get pods -n $(NAMESPACE) -l app=$CM_NAME -o wide
+            helm status $CM_NAME -n $(NAMESPACE) | head -n 6
+          done
+
+          echo "=========================================="
+          echo " SHARED CERTIFICATE MANAGER DEPLOYMENTS VERIFIED"
+          echo "=========================================="

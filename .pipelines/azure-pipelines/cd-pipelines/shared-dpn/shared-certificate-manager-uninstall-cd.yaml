@@ -1,0 +1,294 @@
+trigger: none
+
+# =============================================================================
+# Shared DPN — Certificate Manager / Vault Uninstall Pipeline (N instances)
+#
+# Helm uninstalls the selected SHARED component(s) for instances 02..N.
+# The primary releases (dpn-certificate-manager, vault-https) are NEVER touched —
+# use certificate-manager-uninstall-cd.yaml for them.
+#
+# totalDpnCount = how many DPNs in total, INCLUDING the primary:
+#   3 -> uninstalls shared instances 02 and 03
+#
+# Releases per instance 0N:
+#   certificate-manager  ->  dpn-certificate-manager-0N
+#   vault-https          ->  vault-https-0N
+# Order: certificate-manager first, then vault-https (so no cert-manager is left
+# pointing at a removed Vault).
+#
+# WARNING: uninstalling vault-https-0N also deletes PVC dpn-vault-https-0N-data, i.e. that
+# Vault's data. Key Vault secrets (VAULT-TOKEN-0N, VAULT-APPROLE-SECRET-ID-0N) are
+# left in place — delete them manually if the instance is being retired.
+# =============================================================================
+
+parameters:
+
+  - name: ServiceConnection
+    displayName: 'ServiceConnection details'
+    type: string
+    default: 'sc-dpn-dev-001'
+    values:
+      - sc-dpn-dev-001
+      - sc-dpn-dev-002
+      - sc-dpn-test-001
+      - sc-dpn-test-002
+      - sc-dpn-pdev-ppd-001
+      - sc-dpn-ptest-ppd-001
+      - sc-dpn-puat-ppd-001
+
+  - name: environment
+    displayName: Environment Name
+    type: string
+    default: 'dev'
+    values:
+      - dev
+      - devtest
+      - test
+      - pdev
+      - ptest
+      - puat
+
+  - name: dpnCluster
+    displayName: "Target DPN Cluster (pdev/ptest/puat have only one DPN — dpn02 is disabled for those environments)"
+    type: string
+    default: dpn01
+    values:
+      - dpn01
+      - dpn02
+
+  - name: totalDpnCount
+    displayName: "Total DPNs INCLUDING the primary (e.g. 3 = primary + shared 02, 03). Minimum 2. Uninstalls shared instances 02..N only"
+    type: number
+    default: 2
+
+  - name: component
+    displayName: "Shared Component to Uninstall"
+    type: string
+    default: certificate-manager
+    values:
+      - certificate-manager
+      - vault-https
+      - both
+
+variables:
+  - name: TOTAL_DPN
+    value: "${{ parameters.totalDpnCount }}"
+
+  - name: PARAMETERS_FILE
+    value: ".pipelines/azure-pipelines/config/${{ parameters.environment }}-${{ parameters.dpnCluster }}.json"
+
+  - ${{ if or(eq(parameters.environment, 'pdev'), eq(parameters.environment, 'ptest'), eq(parameters.environment, 'puat')) }}:
+    - name: APPROVAL_GROUP
+      value: dsi-ppd
+  - ${{ elseif or(eq(parameters.environment, 'devtest'), eq(parameters.environment, 'test')) }}:
+    - name: APPROVAL_GROUP
+      value: dsi-devtest
+  - ${{ else }}:
+    - name: APPROVAL_GROUP
+      value: dsi-dev
+
+# =============================================================================
+# Stage 1 — Guard (single-DPN environments + instance count)
+# =============================================================================
+stages:
+- stage: GuardSharedDpn
+  displayName: "Guard — DPN Cluster + Instance Count"
+  # Runs on EVERY run and FAILS only for an invalid combo. Do NOT gate this stage
+  # with a `condition:` — a skipped guard makes downstream `succeeded()` stages
+  # skip too (a skip is NOT a success).
+  jobs:
+  - job: Block
+    pool:
+      name: <<YOUR AGENT POOL>>
+    steps:
+    - script: |
+        ENV="${{ parameters.environment }}"
+        CLUSTER="${{ parameters.dpnCluster }}"
+        if printf '%s' "$ENV" | grep -qE '^(pdev|ptest|puat)$' && [ "$CLUSTER" = "dpn02" ]; then
+          echo "##[error]dpn02 is disabled for environment '$ENV' — it has only a single DPN."
+          exit 1
+        fi
+        TOTAL="$(TOTAL_DPN)"
+        if ! [[ "$TOTAL" =~ ^[0-9]+$ ]] || [ "$TOTAL" -lt 2 ]; then
+          echo "##[error]totalDpnCount must be 2 or more (it counts the primary): got '$TOTAL'."
+          exit 1
+        fi
+        echo "Guard passed: '$ENV' / '$CLUSTER', shared instances 02..$(printf '%02d' "$TOTAL")."
+      displayName: "Validate DPN cluster + totalDpnCount"
+
+# =============================================================================
+# Stage 2 — Approval (gated on the environment's approver group)
+# =============================================================================
+- stage: Approval
+  displayName: "Approval Gate"
+  dependsOn: GuardSharedDpn
+  condition: succeeded()
+
+  jobs:
+  - deployment: ApprovalJob
+    displayName: "Approve Shared DPN Uninstall"
+    pool:
+      name: <<YOUR AGENT POOL>>
+    environment: "$(APPROVAL_GROUP)"
+    strategy:
+      runOnce:
+        deploy:
+          steps:
+          - script: |
+              echo "===================================================="
+              echo " APPROVAL REQUIRED BEFORE SHARED DPN UNINSTALL"
+              echo "===================================================="
+              echo "Environment : ${{ parameters.environment }}"
+              echo "Cluster     : ${{ parameters.dpnCluster }}"
+              echo "Component   : ${{ parameters.component }}"
+              echo "Instances   : $(for i in $(seq 2 $(TOTAL_DPN)); do printf '%02d ' "$i"; done)(primary untouched)"
+              if [ "${{ parameters.component }}" != "certificate-manager" ]; then
+                echo "WARNING     : vault-https-0N uninstall deletes PVC dpn-vault-https-0N-data (Vault data)"
+              fi
+              echo "===================================================="
+
+# =============================================================================
+# Stage 3 — Uninstall
+# =============================================================================
+- stage: Uninstall
+  displayName: "Uninstall Shared [${{ parameters.environment }}-${{ parameters.dpnCluster }}] — ${{ parameters.component }}"
+  dependsOn:
+  - GuardSharedDpn
+  - Approval
+  condition: succeeded()
+
+  jobs:
+  - deployment: UninstallJob
+    displayName: "Helm Uninstall (02..${{ parameters.totalDpnCount }})"
+    pool:
+      name: <<YOUR AGENT POOL>>
+    # test has no certificate-manager-test ADO environment; it runs under the
+    # devtest environment's permissions (same dsi-devtest approver group).
+    ${{ if eq(parameters.environment, 'test') }}:
+      environment: "certificate-manager-devtest"
+    ${{ else }}:
+      environment: "certificate-manager-${{ parameters.environment }}"
+
+    strategy:
+      runOnce:
+        deploy:
+          steps:
+          - checkout: self
+
+          - script: |
+              echo "Loading config from: $(PARAMETERS_FILE)"
+              for param in $(jq -r 'keys_unsorted | .[]' "$(Build.SourcesDirectory)/$(PARAMETERS_FILE)"); do
+                value=$(jq -r ".\"$param\"" "$(Build.SourcesDirectory)/$(PARAMETERS_FILE)")
+                echo "##vso[task.setvariable variable=$param]$value"
+              done
+            displayName: "Load Environment Config"
+
+          - task: AzureCLI@2
+            displayName: "Helm Uninstall — ${{ parameters.component }}"
+            inputs:
+              azureSubscription: "${{ parameters.ServiceConnection }}"
+              scriptType: bash
+              scriptLocation: inlineScript
+              inlineScript: |
+                set -euo pipefail
+
+                which kubelogin >/dev/null 2>&1 || az aks install-cli
+                kubelogin --version >/dev/null
+                helm version >/dev/null
+                az account set --subscription $(AZURE_SUBSCRIPTION_ID)
+                az aks get-credentials \
+                  --resource-group $(RESOURCE_GROUP) \
+                  --name $(AKS_CLUSTER) \
+                  --overwrite-existing
+                kubelogin convert-kubeconfig -l azurecli
+
+                uninstall() {
+                  local release=$1
+                  if helm status "$release" -n $(NAMESPACE) >/dev/null 2>&1; then
+                    echo "Uninstalling: $release"
+                    helm uninstall "$release" -n $(NAMESPACE)
+                    echo "$release uninstalled successfully"
+                  else
+                    echo "$release not found in $(NAMESPACE) — skipping"
+                  fi
+                }
+
+                COMPONENT="${{ parameters.component }}"
+
+                if [ "$COMPONENT" = "certificate-manager" ] || [ "$COMPONENT" = "both" ]; then
+                  for i in $(seq 2 $(TOTAL_DPN)); do
+                    uninstall "dpn-certificate-manager-$(printf '%02d' "$i")"
+                  done
+                fi
+
+                if [ "$COMPONENT" = "vault-https" ] || [ "$COMPONENT" = "both" ]; then
+                  for i in $(seq 2 $(TOTAL_DPN)); do
+                    uninstall "vault-https-$(printf '%02d' "$i")"
+                  done
+                fi
+
+# =============================================================================
+# Stage 4 — Verify
+# =============================================================================
+- stage: Verify
+  displayName: "Verify Removal"
+  dependsOn: Uninstall
+  condition: succeeded()
+
+  jobs:
+  - job: Verify
+    displayName: "Check Remaining Helm Releases"
+    pool:
+      name: <<YOUR AGENT POOL>>
+
+    steps:
+    - checkout: self
+
+    - script: |
+        echo "Loading config from: $(PARAMETERS_FILE)"
+        for param in $(jq -r 'keys_unsorted | .[]' "$(Build.SourcesDirectory)/$(PARAMETERS_FILE)"); do
+          value=$(jq -r ".\"$param\"" "$(Build.SourcesDirectory)/$(PARAMETERS_FILE)")
+          echo "##vso[task.setvariable variable=$param]$value"
+        done
+      displayName: "Load Environment Config"
+
+    - task: AzureCLI@2
+      displayName: "List Remaining Helm Releases"
+      inputs:
+        azureSubscription: "${{ parameters.ServiceConnection }}"
+        scriptType: bash
+        scriptLocation: inlineScript
+        inlineScript: |
+          set -euo pipefail
+
+          which kubelogin >/dev/null 2>&1 || az aks install-cli
+          kubelogin --version >/dev/null
+          helm version >/dev/null
+          az account set --subscription $(AZURE_SUBSCRIPTION_ID)
+          az aks get-credentials \
+            --resource-group $(RESOURCE_GROUP) \
+            --name $(AKS_CLUSTER) \
+            --overwrite-existing
+          kubelogin convert-kubeconfig -l azurecli
+
+          COMPONENT="${{ parameters.component }}"
+          LEFT=0
+          for i in $(seq 2 $(TOTAL_DPN)); do
+            N=$(printf '%02d' "$i")
+            RELEASES=""
+            [ "$COMPONENT" != "vault-https" ] && RELEASES="$RELEASES dpn-certificate-manager-$N"
+            [ "$COMPONENT" != "certificate-manager" ] && RELEASES="$RELEASES vault-https-$N"
+            for r in $RELEASES; do
+              if helm status "$r" -n $(NAMESPACE) >/dev/null 2>&1; then
+                echo "##[error]$r is still installed"
+                LEFT=1
+              else
+                echo "  [OK] $r removed"
+              fi
+            done
+          done
+
+          echo "Remaining Helm releases in $(NAMESPACE):"
+          helm list -n $(NAMESPACE)
+
+          [ "$LEFT" -eq 0 ] || exit 1
