@@ -165,10 +165,8 @@ logging:
     # traceId/spanId added via Micrometer Tracing's MDC integration (populated automatically
     # once management.tracing.export.enabled=true below - no code changes needed at log call sites).
     # Existing clientId MDC field is preserved exactly as before.
-    # Log Analytics prefix: [service.name=..., component.name=...] comes first on every line;
-    # %component is the fixed (Deployment) part of HOSTNAME - see ComponentNameResolver.
-    console: "[service.name=dpn-federator-certificate-manager, component.name=%component] %d{yyyy-MM-dd HH:mm:ss.SSS} [%thread] %-5level %logger{36} [%X{clientId}] [traceId=%X{traceId:-}] [spanId=%X{spanId:-}] - %msg%n"
-    file: "[service.name=dpn-federator-certificate-manager, component.name=%component] %d{yyyy-MM-dd HH:mm:ss.SSS} [%thread] %-5level %logger{36} [%X{clientId}] [traceId=%X{traceId:-}] [spanId=%X{spanId:-}] - %msg%n"
+    console: "%d{yyyy-MM-dd HH:mm:ss.SSS} [%thread] %-5level %logger{36} [%X{clientId}] [traceId=%X{traceId:-}] [spanId=%X{spanId:-}] - %msg%n"
+    file: "%d{yyyy-MM-dd HH:mm:ss.SSS} [%thread] %-5level %logger{36} [%X{clientId}] [traceId=%X{traceId:-}] [spanId=%X{spanId:-}] - %msg%n"
 
 # OpenTelemetry tracing/logging - both exported via OTLP/HTTP (port 4318) to a Collector, using
 # Spring Boot 4.1's native management.opentelemetry.* autoconfiguration (spring-boot-opentelemetry
