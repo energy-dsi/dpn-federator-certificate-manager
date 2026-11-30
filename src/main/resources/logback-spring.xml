@@ -12,10 +12,6 @@
          for the active appender below; harmless if unused. -->
     <include resource="org/springframework/boot/logging/logback/defaults.xml"/>
 
-    <!-- %component -> fixed part of HOSTNAME (service.name/component.name prefix for Log Analytics). -->
-    <conversionRule conversionWord="component"
-                    converterClass="uk.gov.dbt.ndtp.federator.certificate.manager.config.logging.ComponentConverter"/>
-
     <springProperty scope="context" name="appName" source="spring.application.name" defaultValue="certificate-manager"/>
 
     <!-- Structured JSON console appender, matching the OpenTelemetry Log Data Model
