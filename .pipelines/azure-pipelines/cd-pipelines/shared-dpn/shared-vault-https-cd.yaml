@@ -1,0 +1,512 @@
+trigger: none
+
+# =============================================================================
+# Shared DPN — Vault HTTPS CD Pipeline (N instances)
+#
+# Deploys the SHARED DPN Vaults (dpn-vault-https-02 .. dpn-vault-https-<N>) next to the
+# primary Vault. The primary release (vault-https / dpn-vault-https) is NEVER
+# touched by this pipeline — it is deployed by vault-https-cd.yaml.
+#
+# totalDpnCount = how many DPNs in total, INCLUDING the primary:
+#   2 -> primary + 02             (deploys vault-https-02)
+#   3 -> primary + 02, 03         (deploys vault-https-02, vault-https-03)
+#   N -> primary + 02 .. N
+#
+# Every shared instance needs its own overlay, layered on top of the primary file:
+#   charts/vault-https/values-<env>-<cluster>.yaml        (primary, base layer)
+#   charts/vault-https/values-<env>-<cluster>-0N.yaml     (instance 0N overlay)
+# The pipeline first checks ALL overlays 02..N exist (and that each one's
+# fullnameOverride is dpn-vault-https-0N) and exits before deploying anything if not.
+#
+# Per instance 0N:
+#   Helm release vault-https-0N, Deployment/Service dpn-vault-https-0N, LB dpn-vault-https-0N-lb,
+#   PVC dpn-vault-https-0N-data. Reuses the primary's Key Vault unseal key, managed identity
+#   and TLS cert/key; only the root token is new (Key Vault secret VAULT-TOKEN-0N).
+#
+# Pipeline stages:
+#   1. Validate  — values file check + helm lint + dry-run for every instance
+#   2. Approval  — ADO environment approval (dsi-dev / dsi-devtest / dsi-ppd)
+#   3. Deploy    — helm upgrade --install, instance by instance
+#   4. Verify    — pod + service status + vault seal check per instance
+#   5. VaultInit — (opt-in) init + KV v2 + audit, root token -> VAULT-TOKEN-0N
+#
+# Next: shared-vault-load-bundle-cd -> shared-vault-approle-setup-cd ->
+#       shared-certificate-manager-cd (same totalDpnCount).
+# =============================================================================
+
+parameters:
+
+  - name: ServiceConnection
+    displayName: 'ServiceConnection details'
+    type: string
+    default: 'sc-dpn-dev-001'
+    values:
+      - sc-dpn-dev-001
+      - sc-dpn-dev-002
+      - sc-dpn-test-001
+      - sc-dpn-test-002
+      - sc-dpn-pdev-ppd-001
+      - sc-dpn-ptest-ppd-001
+      - sc-dpn-puat-ppd-001
+
+  - name: environment
+    displayName: Environment Name
+    type: string
+    default: 'dev'
+    values:
+      - dev
+      - devtest
+      - test
+      - pdev
+      - ptest
+      - puat
+
+  - name: dpnCluster
+    displayName: "Target DPN Cluster (pdev/ptest/puat have only one DPN — dpn02 is disabled for those environments)"
+    type: string
+    default: "dpn01"
+    values:
+      - dpn01
+      - dpn02
+
+  - name: totalDpnCount
+    displayName: "Total DPNs INCLUDING the primary (e.g. 3 = primary + shared 02, 03). Minimum 2. Deploys shared Vaults 02..N only"
+    type: number
+    default: 2
+
+  - name: vaultImageTag
+    displayName: "Vault Image Tag (e.g. 1.16)"
+    type: string
+    default: "1.16"
+
+  - name: runVaultInit
+    displayName: "Run Vault Init? (enables KV v2 + audit logs, stores root token as VAULT-TOKEN-0N — safe to run on existing vaults)"
+    type: boolean
+    default: true
+
+variables:
+  - name: CHART_DIR
+    value: "charts/vault-https"
+
+  # Primary values file — base layer under every instance overlay
+  - name: VALUES_FILE
+    value: "charts/vault-https/values-${{ parameters.environment }}-${{ parameters.dpnCluster }}.yaml"
+
+  # Instance overlay = $(VALUES_PREFIX)-0N.yaml
+  - name: VALUES_PREFIX
+    value: "charts/vault-https/values-${{ parameters.environment }}-${{ parameters.dpnCluster }}"
+
+  - name: TOTAL_DPN
+    value: "${{ parameters.totalDpnCount }}"
+
+  - name: PARAMETERS_FILE
+    value: ".pipelines/azure-pipelines/config/${{ parameters.environment }}-${{ parameters.dpnCluster }}.json"
+
+  - ${{ if or(eq(parameters.environment, 'pdev'), eq(parameters.environment, 'ptest'), eq(parameters.environment, 'puat')) }}:
+    - name: APPROVAL_GROUP
+      value: dsi-ppd
+  - ${{ elseif or(eq(parameters.environment, 'devtest'), eq(parameters.environment, 'test')) }}:
+    - name: APPROVAL_GROUP
+      value: dsi-devtest
+  - ${{ else }}:
+    - name: APPROVAL_GROUP
+      value: dsi-dev
+
+# ============================================================
+# Stage 1 — Validate
+# ============================================================
+stages:
+
+- stage: Validate
+  displayName: "Lint + Dry Run [${{ parameters.environment }}-${{ parameters.dpnCluster }}] x shared 02..${{ parameters.totalDpnCount }}"
+
+  jobs:
+  - job: Validate
+    displayName: "Values Check + Helm Lint + Dry Run"
+    pool:
+      name: "<<YOUR AGENT POOL>>"
+
+    steps:
+    - checkout: self
+
+    - script: |
+        echo "Loading config from: $(PARAMETERS_FILE)"
+        for param in $(jq -r 'keys_unsorted | .[]' "$(Build.SourcesDirectory)/$(PARAMETERS_FILE)"); do
+          value=$(jq -r ".\"$param\"" "$(Build.SourcesDirectory)/$(PARAMETERS_FILE)")
+          echo "##vso[task.setvariable variable=$param]$value"
+        done
+      displayName: "Load Environment Config"
+
+    # Guard — pdev/ptest/puat only have one DPN; dpn02 is disabled for these environments
+    - script: |
+        echo "##[error]dpn02 is disabled for environment '${{ parameters.environment }}' — it has only a single DPN."
+        exit 1
+      displayName: "Block dpn02 for single-DPN environments"
+      condition: and(succeeded(), in('${{ parameters.environment }}', 'pdev', 'ptest', 'puat'), eq('${{ parameters.dpnCluster }}', 'dpn02'))
+
+    # Guard — every shared instance 02..N must have its values file BEFORE anything deploys
+    - script: |
+        set -uo pipefail
+        TOTAL="$(TOTAL_DPN)"
+        if ! [[ "$TOTAL" =~ ^[0-9]+$ ]] || [ "$TOTAL" -lt 2 ]; then
+          echo "##[error]totalDpnCount must be 2 or more (it counts the primary): got '$TOTAL'."
+          echo "##[error]Example: 3 = primary + shared 02, 03."
+          exit 1
+        fi
+        if [ ! -f "$(VALUES_FILE)" ]; then
+          echo "##[error]Primary values file not present: $(VALUES_FILE) — so exiting."
+          exit 1
+        fi
+        echo "Primary (base) values file : $(VALUES_FILE)"
+        echo "Shared instances requested : 02..$(printf '%02d' "$TOTAL") ($((TOTAL - 1)) instance(s))"
+
+        FAILED=0
+        for i in $(seq 2 "$TOTAL"); do
+          N=$(printf '%02d' "$i")
+          F="$(VALUES_PREFIX)-$N.yaml"
+          if [ ! -f "$F" ]; then
+            echo "##[error]Values file not present for shared DPN $N: $F"
+            FAILED=1
+            continue
+          fi
+          # A copied overlay with the wrong name would overwrite another instance.
+          NAME=$(sed -nE 's/^fullnameOverride:[[:space:]]*"?([^"[:space:]]+)"?.*/\1/p' "$F" | head -1)
+          if [ "$NAME" != "dpn-vault-https-$N" ]; then
+            echo "##[error]$F must set fullnameOverride: \"dpn-vault-https-$N\" (found '${NAME}')."
+            FAILED=1
+            continue
+          fi
+          echo "  [OK] shared DPN $N -> $F"
+        done
+
+        if [ "$FAILED" -ne 0 ]; then
+          echo "##[error]Shared DPN values file(s) missing or invalid — so exiting. Nothing was deployed."
+          exit 1
+        fi
+      displayName: "Check Shared DPN Values Files (02..${{ parameters.totalDpnCount }})"
+
+    - task: AzureCLI@2
+      displayName: "AKS Auth + Helm Lint + Dry Run (all shared instances)"
+      inputs:
+        azureSubscription: "${{ parameters.ServiceConnection }}"
+        scriptType: bash
+        scriptLocation: inlineScript
+        inlineScript: |
+          set -euo pipefail
+
+          echo "=========================================="
+          echo " INSTALL TOOLS"
+          echo "=========================================="
+          which kubelogin >/dev/null 2>&1 || az aks install-cli --client-version v1.31.0 --kubelogin-version v0.1.4
+          kubelogin --version >/dev/null
+          helm version >/dev/null
+
+          echo "=========================================="
+          echo " AKS AUTH"
+          echo "=========================================="
+          az account set --subscription $(AZURE_SUBSCRIPTION_ID)
+          az aks get-credentials \
+            --resource-group $(RESOURCE_GROUP) \
+            --name $(AKS_CLUSTER) \
+            --overwrite-existing
+          kubelogin convert-kubeconfig -l azurecli
+
+          for i in $(seq 2 $(TOTAL_DPN)); do
+            N=$(printf '%02d' "$i")
+            echo "=========================================="
+            echo " HELM LINT + DRY RUN — vault-https-$N"
+            echo "=========================================="
+            helm lint $(CHART_DIR) -f "$(VALUES_FILE)" -f "$(VALUES_PREFIX)-$N.yaml" \
+              --set image.tag="${{ parameters.vaultImageTag }}"
+
+            helm upgrade --install vault-https-$N $(CHART_DIR) \
+              --namespace $(NAMESPACE) \
+              -f "$(VALUES_FILE)" \
+              -f "$(VALUES_PREFIX)-$N.yaml" \
+              --set image.tag="${{ parameters.vaultImageTag }}" \
+              --dry-run >/dev/null
+            echo "vault-https-$N: validation passed"
+          done
+
+          echo "Validation passed for all shared instances"
+
+# ============================================================
+#  Stage 2 — Approval (gated on the environment's approver group)
+# ============================================================
+- stage: Approval
+  displayName: "Approval Gate"
+  dependsOn: Validate
+  condition: succeeded()
+
+  jobs:
+  - deployment: ApprovalJob
+    displayName: "Approve Shared DPN Vault Deployment"
+    environment: "$(APPROVAL_GROUP)"
+    strategy:
+      runOnce:
+        deploy:
+          steps:
+          - script: |
+              echo "=========================================="
+              echo " APPROVAL REQUIRED BEFORE SHARED DPN VAULT DEPLOY"
+              echo "=========================================="
+              echo "Environment : ${{ parameters.environment }}"
+              echo "Cluster     : ${{ parameters.dpnCluster }}"
+              echo "Total DPNs  : ${{ parameters.totalDpnCount }} (primary untouched)"
+              echo "Releases    : $(for i in $(seq 2 $(TOTAL_DPN)); do printf 'vault-https-%02d ' "$i"; done)"
+              echo "=========================================="
+
+# ============================================================
+# Stage 3 — Deploy
+# ============================================================
+- stage: Deploy
+  displayName: "Deploy Shared Vaults [${{ parameters.environment }}-${{ parameters.dpnCluster }}]"
+  dependsOn:
+  - Validate
+  - Approval
+
+  condition: succeeded()
+
+  jobs:
+  - deployment: DeploySharedVaults
+    displayName: "Helm Upgrade --install (02..${{ parameters.totalDpnCount }})"
+    pool:
+      name: "<<YOUR AGENT POOL>>"
+    environment: "$(APPROVAL_GROUP)"
+
+    strategy:
+      runOnce:
+        deploy:
+          steps:
+          - checkout: self
+
+          - script: |
+              for param in $(jq -r 'keys_unsorted | .[]' "$(Build.SourcesDirectory)/$(PARAMETERS_FILE)"); do
+                value=$(jq -r ".\"$param\"" "$(Build.SourcesDirectory)/$(PARAMETERS_FILE)")
+                echo "##vso[task.setvariable variable=$param]$value"
+              done
+            displayName: "Load Environment Config"
+
+          - task: AzureCLI@2
+            displayName: "Helm Deploy Shared Vaults"
+            inputs:
+              azureSubscription: "${{ parameters.ServiceConnection }}"
+              scriptType: bash
+              scriptLocation: inlineScript
+              inlineScript: |
+                set -euo pipefail
+
+                which kubelogin >/dev/null 2>&1 || az aks install-cli --client-version v1.31.0 --kubelogin-version v0.1.4
+                kubelogin --version >/dev/null
+                helm version >/dev/null
+
+                az account set --subscription $(AZURE_SUBSCRIPTION_ID)
+                az aks get-credentials \
+                  --resource-group $(RESOURCE_GROUP) \
+                  --name $(AKS_CLUSTER) \
+                  --overwrite-existing
+                kubelogin convert-kubeconfig -l azurecli
+
+                mkdir -p $(Build.ArtifactStagingDirectory)/deployed-digest
+
+                for i in $(seq 2 $(TOTAL_DPN)); do
+                  N=$(printf '%02d' "$i")
+                  RELEASE="vault-https-$N"
+                  VAULT_NAME="dpn-vault-https-$N"
+
+                  echo "=========================================="
+                  echo " DEPLOYING SHARED VAULT $N"
+                  echo " Environment : ${{ parameters.environment }}"
+                  echo " Cluster     : ${{ parameters.dpnCluster }}"
+                  echo " AKS         : $(AKS_CLUSTER)"
+                  echo " Namespace   : $(NAMESPACE)"
+                  echo " Release     : $RELEASE"
+                  echo " Values      : $(VALUES_FILE) + $(VALUES_PREFIX)-$N.yaml"
+                  echo " Image tag   : ${{ parameters.vaultImageTag }}"
+                  echo "=========================================="
+
+                  helm upgrade --install $RELEASE $(CHART_DIR) \
+                    --namespace $(NAMESPACE) \
+                    -f "$(VALUES_FILE)" \
+                    -f "$(VALUES_PREFIX)-$N.yaml" \
+                    --set image.tag="${{ parameters.vaultImageTag }}" \
+                    --wait \
+                    --timeout 5m
+
+                  echo "------------------------------------------"
+                  echo " POST-DEPLOY STATUS — $VAULT_NAME"
+                  echo "------------------------------------------"
+                  kubectl get pods -n $(NAMESPACE) -l app=$VAULT_NAME -o wide
+                  kubectl get svc  -n $(NAMESPACE) -l app=$VAULT_NAME
+
+                  VAULT_DIGEST=$(kubectl get pods -n $(NAMESPACE) \
+                    -l app=$VAULT_NAME \
+                    -o jsonpath='{.items[0].status.containerStatuses[0].imageID}')
+
+                  if [ -z "$VAULT_DIGEST" ]; then
+                    echo "##[error]Could not resolve deployed $VAULT_NAME image digest from pod status"
+                    exit 1
+                  fi
+                  echo "$VAULT_NAME image digest: $VAULT_DIGEST"
+
+                  {
+                    echo "$VAULT_DIGEST"
+                    echo "component=vault-https"
+                    echo "instance=$N"
+                    echo "release=$RELEASE"
+                    echo "environment=${{ parameters.environment }}"
+                    echo "dpnCluster=${{ parameters.dpnCluster }}"
+                    echo "imageTag=${{ parameters.vaultImageTag }}"
+                  } > $(Build.ArtifactStagingDirectory)/deployed-digest/vault-https-$N-digest.txt
+
+                  echo "Shared Vault $N deployed successfully"
+                done
+
+          - task: PublishBuildArtifacts@1
+            displayName: "Publish Deployed Image Digests"
+            inputs:
+              pathToPublish: "$(Build.ArtifactStagingDirectory)/deployed-digest"
+              artifactName: "deployed-image-digest"
+
+# ============================================================
+# Stage 4 — Verify
+# ============================================================
+- stage: Verify
+  displayName: "Verify Shared Vaults [${{ parameters.environment }}-${{ parameters.dpnCluster }}]"
+  dependsOn: Deploy
+  condition: succeeded()
+
+  jobs:
+  - job: Verify
+    displayName: "Vault HTTPS Health Check (02..${{ parameters.totalDpnCount }})"
+    pool:
+      name: "<<YOUR AGENT POOL>>"
+
+    steps:
+    - checkout: self
+
+    - script: |
+        for param in $(jq -r 'keys_unsorted | .[]' "$(Build.SourcesDirectory)/$(PARAMETERS_FILE)"); do
+          value=$(jq -r ".\"$param\"" "$(Build.SourcesDirectory)/$(PARAMETERS_FILE)")
+          echo "##vso[task.setvariable variable=$param]$value"
+        done
+      displayName: "Load Environment Config"
+
+    - task: AzureCLI@2
+      displayName: "Vault HTTPS Seal Status Check"
+      inputs:
+        azureSubscription: "${{ parameters.ServiceConnection }}"
+        scriptType: bash
+        scriptLocation: inlineScript
+        inlineScript: |
+          set -euo pipefail
+
+          which kubelogin >/dev/null 2>&1 || az aks install-cli --client-version v1.31.0 --kubelogin-version v0.1.4
+          az account set --subscription $(AZURE_SUBSCRIPTION_ID)
+          az aks get-credentials \
+            --resource-group $(RESOURCE_GROUP) \
+            --name $(AKS_CLUSTER) \
+            --overwrite-existing
+          kubelogin convert-kubeconfig -l azurecli
+
+          for i in $(seq 2 $(TOTAL_DPN)); do
+            N=$(printf '%02d' "$i")
+            VAULT_NAME="dpn-vault-https-$N"
+
+            echo "=========================================="
+            echo " $VAULT_NAME — POD / SERVICE / SEAL STATUS"
+            echo "=========================================="
+            kubectl get pods -n $(NAMESPACE) -l app=$VAULT_NAME -o wide
+            kubectl get svc -n $(NAMESPACE) -l app=$VAULT_NAME
+
+            VAULT_POD=$(kubectl get pod -n $(NAMESPACE) -l app=$VAULT_NAME \
+              -o jsonpath='{.items[0].metadata.name}')
+
+            echo "Pod: $VAULT_POD"
+            kubectl exec -n $(NAMESPACE) $VAULT_POD -- \
+              sh -c 'VAULT_ADDR=https://127.0.0.1:8200 VAULT_SKIP_VERIFY=true vault status || true'
+          done
+
+          echo "Verification complete"
+
+# ============================================================
+# Stage 5 — Vault Init (opt-in, first deploy only)
+# ============================================================
+- stage: VaultInit
+  displayName: "Vault Init Shared Vaults [${{ parameters.environment }}-${{ parameters.dpnCluster }}]"
+  dependsOn: Verify
+  condition: and(succeeded(), ${{ parameters.runVaultInit }})
+
+  jobs:
+  - job: VaultInit
+    displayName: "Initialize Vault + Enable KV v2 (02..${{ parameters.totalDpnCount }})"
+    pool:
+      name: "<<YOUR AGENT POOL>>"
+
+    steps:
+    - checkout: self
+
+    - script: |
+        for param in $(jq -r 'keys_unsorted | .[]' "$(Build.SourcesDirectory)/$(PARAMETERS_FILE)"); do
+          value=$(jq -r ".\"$param\"" "$(Build.SourcesDirectory)/$(PARAMETERS_FILE)")
+          echo "##vso[task.setvariable variable=$param]$value"
+        done
+      displayName: "Load Environment Config"
+
+    - task: AzureCLI@2
+      displayName: "Run Vault Init Script per Shared Vault"
+      inputs:
+        azureSubscription: "${{ parameters.ServiceConnection }}"
+        scriptType: bash
+        scriptLocation: inlineScript
+        inlineScript: |
+          set -euo pipefail
+
+          which kubelogin >/dev/null 2>&1 || az aks install-cli --client-version v1.31.0 --kubelogin-version v0.1.4
+          az account set --subscription $(AZURE_SUBSCRIPTION_ID)
+          az aks get-credentials \
+            --resource-group $(RESOURCE_GROUP) \
+            --name $(AKS_CLUSTER) \
+            --overwrite-existing
+          kubelogin convert-kubeconfig -l azurecli
+
+          INIT_DIR="$(Build.ArtifactStagingDirectory)/vault-init"
+          mkdir -p "$INIT_DIR"
+
+          for i in $(seq 2 $(TOTAL_DPN)); do
+            N=$(printf '%02d' "$i")
+            echo "=========================================="
+            echo " VAULT INIT — dpn-vault-https-$N (root token -> VAULT-TOKEN-$N)"
+            echo "=========================================="
+            # The root token is always stored in Key Vault for shared Vaults:
+            # the load-bundle / AppRole pipelines read it from VAULT-TOKEN-0N.
+            NAMESPACE=$(NAMESPACE) \
+            KV_MOUNT=pki-client \
+            AKV_NAME=$(KEY_VAULT_NAME) \
+            STORE_ROOT_TOKEN=true \
+            VAULT_POD_LABEL="app=dpn-vault-https-$N" \
+            SECRET_NAME="VAULT-TOKEN-$N" \
+            INIT_FILE="$INIT_DIR/vault-init-$N.txt" \
+            bash .pipelines/scripts/vault-init.sh
+
+            if [ ! -f "$INIT_DIR/vault-init-$N.txt" ]; then
+              echo "dpn-vault-https-$N was already initialized — no init file generated on this run." \
+                > "$INIT_DIR/vault-init-$N.txt"
+            fi
+          done
+
+    - script: |
+        mkdir -p "$(Build.ArtifactStagingDirectory)/vault-init"
+        if [ -z "$(ls -A "$(Build.ArtifactStagingDirectory)/vault-init")" ]; then
+          echo "Vault init did not produce any output on this run." \
+            > "$(Build.ArtifactStagingDirectory)/vault-init/vault-init-none.txt"
+        fi
+      displayName: "Ensure Init Files Exist"
+      condition: always()
+
+    - task: PublishPipelineArtifact@1
+      displayName: "Publish Init Files (root tokens + recovery keys, one file per shared Vault)"
+      condition: always()
+      inputs:
+        targetPath: "$(Build.ArtifactStagingDirectory)/vault-init"
+        artifact: "shared-vault-init-output"

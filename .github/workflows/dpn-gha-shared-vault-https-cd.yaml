@@ -1,0 +1,509 @@
+name: DPN CD - Shared DPN Vault HTTPS
+
+# =============================================================================
+# DPN CD - Shared Vault HTTPS (N instances)
+# GitHub Actions parity for ADO shared-dpn/shared-vault-https-cd.yaml.
+#
+# Deploys the SHARED Vaults vault-https-02 .. vault-https-<N> (Deployment/Service
+# dpn-vault-https-0N, PVC dpn-vault-https-0N-data) next to the primary Vault. The
+# primary release (vault-https / dpn-vault-https) is NEVER touched — use
+# dpn-gha-vault-https-cd.yaml.
+#
+# totalDpnCount = DPNs in total, INCLUDING the primary (3 = primary + 02, 03).
+#
+# Values (layered): charts/vault-https/values/<cloud>/<env>-<cluster>.yaml (base)
+# + charts/vault-https/values/<cloud>/<env>-<cluster>-0N.yaml (instance overlay;
+# must set fullnameOverride dpn-vault-https-0N).
+#
+# Jobs: validate -> deploy (GitHub environment is the approval gate; includes
+# seal-status verify and the opt-in Vault Init). Environment name: Azure uses
+# <environment>-<cluster> (e.g. dev-dpn01, no cloud prefix); AWS/GCP use
+# <cloud>-<environment>-<cluster> (e.g. aws-dev-dpn01).
+#
+# Vault Init stores each root token in the secrets backend:
+#   Azure Key Vault : VAULT-TOKEN-0N
+#   AWS Secrets Mgr : dpn/<env>-<cluster>/vault-https-0N/VAULT_TOKEN
+# Next: shared-vault-load-bundle -> shared-vault-approle-setup -> shared-certificate-manager-cd.
+# =============================================================================
+
+on:
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: "Select Environment"
+        required: true
+        default: "dev"
+        type: choice
+        options:
+          - dev
+          - test
+
+      cluster:
+        description: "Target DPN Cluster"
+        required: true
+        default: "dpn01"
+        type: choice
+        options:
+          - dpn01
+          - dpn02
+
+      cloud:
+        description: "Target Cloud Provider"
+        required: true
+        default: ""
+        type: choice
+        options:
+          - azure
+          - aws
+
+      totalDpnCount:
+        description: "Total DPNs INCLUDING the primary (e.g. 3 = primary + shared 02, 03). Minimum 2. Only shared instances 02..N are touched; the primary is never changed"
+        required: true
+        default: "2"
+        type: string
+
+      vaultImageTag:
+        description: "Vault image tag (e.g. 1.16)"
+        required: true
+        default: "1.16"
+        type: string
+
+      vaultImageRepository:
+        description: "Vault image path AFTER <<your specific value>>/ (e.g. 1.0.1/vault) — leave blank to use the environment's configured repository"
+        required: false
+        default: ""
+        type: string
+
+      runVaultInit:
+        description: "Run Vault Init? (enables KV v2 + audit logs, stores root token — Azure: Key Vault VAULT-TOKEN-0N; AWS: Secrets Manager dpn/<env>-<cluster>/vault-https-0N/VAULT_TOKEN — safe to run on existing vaults)"
+        required: true
+        default: true
+        type: boolean
+
+env:
+  HUB_ROLE_ARN: <<your specific value>>
+  PARAMETERS_FILE: .github/config/${{ inputs.cloud }}/${{ inputs.environment }}-${{ inputs.cluster }}.json
+  CLOUD: ${{ inputs.cloud }}
+  ENVIRONMENT: ${{ inputs.environment }}
+  CLUSTER: ${{ inputs.cluster }}
+  SECRET_PREFIX: dpn/${{ inputs.environment }}-${{ inputs.cluster }}
+  TOTAL_DPN: ${{ inputs.totalDpnCount }}
+  CHART_DIR: charts/vault-https
+  VALUES_FILE: charts/vault-https/values/${{ inputs.cloud }}/${{ inputs.environment }}-${{ inputs.cluster }}.yaml
+  VALUES_PREFIX: charts/vault-https/values/${{ inputs.cloud }}/${{ inputs.environment }}-${{ inputs.cluster }}
+  VAULT_INIT_SCRIPT: .github/config/scripts/vault-init.sh
+  KV_MOUNT: pki-client
+  IMAGE_TAG: ${{ inputs.vaultImageTag }}
+  IMAGE_REPOSITORY: ${{ inputs.vaultImageRepository }}
+
+permissions:
+  id-token: write
+  contents: read
+
+jobs:
+  validate:
+    name: Validate (Values Check + Helm Lint + Dry Run)
+    runs-on: [self-hosted, vmss]
+    # Needed so the OIDC token carries the environment subject the AWS hub-role /
+    # Azure federated-credential trust policies are scoped to.
+    # Azure's GitHub Environments are named "<environment>-<cluster>" (no cloud
+    # prefix, e.g. "test-dpn01"); AWS/GCP environments keep the cloud prefix
+    # (e.g. "aws-test-dpn01", "gcp-test-dpn01").
+    environment: ${{ inputs.cloud == 'azure' && format('{0}-{1}', inputs.environment, inputs.cluster) || format('{0}-{1}-{2}', inputs.cloud, inputs.environment, inputs.cluster) }}
+    steps:
+      - name: Applied Parameters
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          echo "environment=$ENVIRONMENT"
+          echo "cluster=$CLUSTER"
+          echo "cloud=$CLOUD"
+          echo "totalDpnCount=$TOTAL_DPN"
+          echo "vaultImageTag=${IMAGE_TAG}"
+          echo "vaultImageRepository=${IMAGE_REPOSITORY}"
+
+          FAILED=0
+          check_whitespace() {
+            local name="$1" value="$2"
+            if [ "$value" != "$(printf '%s' "$value" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')" ]; then
+              echo "::error::Input '$name' has leading/trailing whitespace: '$value'"
+              FAILED=1
+            fi
+          }
+          check_whitespace "vaultImageTag" "${IMAGE_TAG}"
+          check_whitespace "vaultImageRepository" "${IMAGE_REPOSITORY}"
+          [ "$FAILED" -eq 0 ] || exit 1
+
+      - name: Validate totalDpnCount
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! [[ "$TOTAL_DPN" =~ ^[0-9]+$ ]] || [ "$TOTAL_DPN" -lt 2 ]; then
+            echo "::error::totalDpnCount must be 2 or more (it counts the primary): got '$TOTAL_DPN'."
+            echo "::error::Example: 3 = primary + shared 02, 03."
+            exit 1
+          fi
+          echo "Guard passed: '$ENVIRONMENT' / '$CLUSTER', shared instances 02..$(printf '%02d' "$TOTAL_DPN")."
+
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Read Deployment Config
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          if [ ! -f "${PARAMETERS_FILE}" ]; then
+            echo "ERROR: ${PARAMETERS_FILE} not found!"
+            exit 1
+          fi
+
+          echo "Loading config from ${PARAMETERS_FILE}"
+          for key in $(jq -r 'keys_unsorted[]' "${PARAMETERS_FILE}"); do
+            value=$(jq -r ".\"$key\"" "${PARAMETERS_FILE}")
+            echo "${key}=${value}" >> "$GITHUB_ENV"
+            echo "Set ${key}"
+          done
+
+      - name: Cloud Login
+        uses: ./.github/actions/cloud-login
+        with:
+          cloud: ${{ inputs.cloud }}
+          hub-role-arn: ${{ env.HUB_ROLE_ARN }}
+          azure-client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          azure-tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          aws-region: ${{ env.AWS_REGION }}
+          aws-account-id: ${{ env.AWS_ACCOUNT_ID }}
+          eks-cluster: ${{ env.EKS_CLUSTER }}
+
+      - name: Verify Cluster Access
+        shell: bash
+        run: |
+          set -euo pipefail
+          kubectl get ns >/dev/null
+          echo "Cluster context ready"
+
+      - name: Check Shared DPN Values Files
+        shell: bash
+        run: |
+          set -uo pipefail
+
+          if [ ! -f "$VALUES_FILE" ]; then
+            echo "::error::Primary values file not present: $VALUES_FILE — so exiting."
+            exit 1
+          fi
+          echo "Primary (base) values file : $VALUES_FILE"
+          echo "Shared instances requested : 02..$(printf '%02d' "$TOTAL_DPN") ($((TOTAL_DPN - 1)) instance(s))"
+
+          FAILED=0
+          for i in $(seq 2 "$TOTAL_DPN"); do
+            N=$(printf '%02d' "$i")
+            F="$VALUES_PREFIX-$N.yaml"
+            if [ ! -f "$F" ]; then
+              echo "::error::Values file not present for shared DPN $N: $F"
+              FAILED=1
+              continue
+            fi
+            # A copied overlay with the wrong name would overwrite another instance.
+            NAME=$(sed -nE 's/^fullnameOverride:[[:space:]]*"?([^"[:space:]]+)"?.*/\1/p' "$F" | head -1)
+            if [ "$NAME" != "dpn-vault-https-$N" ]; then
+              echo "::error::$F must set fullnameOverride: \"dpn-vault-https-$N\" (found '${NAME}')."
+              FAILED=1
+              continue
+            fi
+            echo "  [OK] shared DPN $N -> $F"
+          done
+
+          if [ "$FAILED" -ne 0 ]; then
+            echo "::error::Shared DPN values file(s) missing or invalid — so exiting. Nothing was deployed."
+            exit 1
+          fi
+
+      - name: Helm Lint + Dry Run (all shared instances)
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          EXTRA_ARGS=()
+          if [ -n "$IMAGE_REPOSITORY" ]; then
+            EXTRA_ARGS+=(--set image.repository="$IMAGE_REGISTRY/$IMAGE_REPOSITORY")
+          fi
+
+          for i in $(seq 2 "$TOTAL_DPN"); do
+            N=$(printf '%02d' "$i")
+            echo "=========================================="
+            echo " HELM LINT + DRY RUN — vault-https-$N"
+            echo "=========================================="
+            helm lint "$CHART_DIR" -f "$VALUES_FILE" -f "$VALUES_PREFIX-$N.yaml" \
+              --set image.tag="$IMAGE_TAG" "${EXTRA_ARGS[@]}"
+
+            helm upgrade --install "vault-https-$N" "$CHART_DIR" \
+              --namespace "$NAMESPACE" \
+              -f "$VALUES_FILE" \
+              -f "$VALUES_PREFIX-$N.yaml" \
+              --set image.tag="$IMAGE_TAG" "${EXTRA_ARGS[@]}" \
+              --dry-run >/dev/null
+            echo "vault-https-$N: validation passed"
+          done
+
+          echo "Validation passed for all shared instances"
+
+  deploy:
+    name: Deploy Shared Vaults
+    needs: validate
+    runs-on: [self-hosted, vmss]
+    # See the "validate" job's environment comment: Azure drops the cloud prefix.
+    environment: ${{ inputs.cloud == 'azure' && format('{0}-{1}', inputs.environment, inputs.cluster) || format('{0}-{1}-{2}', inputs.cloud, inputs.environment, inputs.cluster) }}
+    steps:
+      - name: Applied Parameters
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          echo "environment=$ENVIRONMENT"
+          echo "cluster=$CLUSTER"
+          echo "cloud=$CLOUD"
+          echo "totalDpnCount=$TOTAL_DPN"
+          echo "vaultImageTag=${IMAGE_TAG}"
+          echo "vaultImageRepository=${IMAGE_REPOSITORY}"
+
+          FAILED=0
+          check_whitespace() {
+            local name="$1" value="$2"
+            if [ "$value" != "$(printf '%s' "$value" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')" ]; then
+              echo "::error::Input '$name' has leading/trailing whitespace: '$value'"
+              FAILED=1
+            fi
+          }
+          check_whitespace "vaultImageTag" "${IMAGE_TAG}"
+          check_whitespace "vaultImageRepository" "${IMAGE_REPOSITORY}"
+          [ "$FAILED" -eq 0 ] || exit 1
+
+      - name: Validate totalDpnCount
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! [[ "$TOTAL_DPN" =~ ^[0-9]+$ ]] || [ "$TOTAL_DPN" -lt 2 ]; then
+            echo "::error::totalDpnCount must be 2 or more (it counts the primary): got '$TOTAL_DPN'."
+            echo "::error::Example: 3 = primary + shared 02, 03."
+            exit 1
+          fi
+          echo "Guard passed: '$ENVIRONMENT' / '$CLUSTER', shared instances 02..$(printf '%02d' "$TOTAL_DPN")."
+
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Read Deployment Config
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          if [ ! -f "${PARAMETERS_FILE}" ]; then
+            echo "ERROR: ${PARAMETERS_FILE} not found!"
+            exit 1
+          fi
+
+          echo "Loading config from ${PARAMETERS_FILE}"
+          for key in $(jq -r 'keys_unsorted[]' "${PARAMETERS_FILE}"); do
+            value=$(jq -r ".\"$key\"" "${PARAMETERS_FILE}")
+            echo "${key}=${value}" >> "$GITHUB_ENV"
+            echo "Set ${key}"
+          done
+
+      - name: Cloud Login
+        uses: ./.github/actions/cloud-login
+        with:
+          cloud: ${{ inputs.cloud }}
+          hub-role-arn: ${{ env.HUB_ROLE_ARN }}
+          azure-client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          azure-tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          aws-region: ${{ env.AWS_REGION }}
+          aws-account-id: ${{ env.AWS_ACCOUNT_ID }}
+          eks-cluster: ${{ env.EKS_CLUSTER }}
+
+      - name: Verify Cluster Access
+        shell: bash
+        run: |
+          set -euo pipefail
+          kubectl get ns >/dev/null
+          echo "Cluster context ready"
+
+      - name: Helm Deploy Shared Vaults
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          EXTRA_ARGS=()
+          if [ -n "$IMAGE_REPOSITORY" ]; then
+            EXTRA_ARGS+=(--set image.repository="$IMAGE_REGISTRY/$IMAGE_REPOSITORY")
+          fi
+
+          # No helm --wait: long-lived watches against the EKS API from this runner are
+          # unreliable ("context deadline exceeded") even when the rollout completes, so
+          # poll readiness with short per-attempt timeouts instead.
+          rollout_wait() { # $1 = deployment name (also the app label and the helm release unless $2 given)
+            local d="$1" rel="${2:-$1}" a
+            for a in 1 2 3 4 5; do
+              if kubectl rollout status "deployment/$d" -n "$NAMESPACE" --timeout=60s; then
+                return 0
+              fi
+              echo "Rollout status attempt $a/5 for $d did not complete within 60s — retrying..."
+              sleep 10
+            done
+            echo "::error::Deployment $d did not report ready after 5 attempts."
+            echo "::group::DEBUG - helm status"
+            helm status "$rel" -n "$NAMESPACE" || true
+            echo "::endgroup::"
+            echo "::group::DEBUG - pod describe (events, scheduling, mounts)"
+            kubectl describe pods -n "$NAMESPACE" -l app="$d" || true
+            echo "::endgroup::"
+            echo "::group::DEBUG - namespace events (most recent 50)"
+            kubectl get events -n "$NAMESPACE" --sort-by='.lastTimestamp' | tail -n 50 || true
+            echo "::endgroup::"
+            return 1
+          }
+
+          mkdir -p "$GITHUB_WORKSPACE/deployed-digest"
+
+          for i in $(seq 2 "$TOTAL_DPN"); do
+            N=$(printf '%02d' "$i")
+            RELEASE="vault-https-$N"
+            VAULT_NAME="dpn-vault-https-$N"
+
+            echo "=========================================="
+            echo " DEPLOYING SHARED VAULT $N"
+            echo " Environment : $ENVIRONMENT"
+            echo " Cluster     : $CLUSTER"
+            echo " Cloud       : $CLOUD"
+            echo " Namespace   : $NAMESPACE"
+            echo " Release     : $RELEASE"
+            echo " Values      : $VALUES_FILE + $VALUES_PREFIX-$N.yaml"
+            echo " Image tag   : $IMAGE_TAG"
+            echo "=========================================="
+
+            if ! helm upgrade --install "$RELEASE" "$CHART_DIR" \
+              --namespace "$NAMESPACE" \
+              -f "$VALUES_FILE" \
+              -f "$VALUES_PREFIX-$N.yaml" \
+              --set image.tag="$IMAGE_TAG" "${EXTRA_ARGS[@]}"; then
+              echo "::error::Helm Deploy (helm upgrade --install) failed for $RELEASE."
+              helm status "$RELEASE" -n "$NAMESPACE" || true
+              exit 1
+            fi
+            echo "Helm upgrade call succeeded — polling rollout status separately..."
+            rollout_wait "$VAULT_NAME" "$RELEASE"
+
+            echo "------------------------------------------"
+            echo " POST-DEPLOY STATUS — $VAULT_NAME"
+            echo "------------------------------------------"
+            kubectl get pods -n "$NAMESPACE" -l "app=$VAULT_NAME" -o wide
+            kubectl get svc  -n "$NAMESPACE" -l "app=$VAULT_NAME"
+
+            VAULT_DIGEST=$(kubectl get pods -n "$NAMESPACE" \
+              -l "app=$VAULT_NAME" \
+              -o jsonpath='{.items[0].status.containerStatuses[0].imageID}')
+            if [ -z "$VAULT_DIGEST" ]; then
+              echo "::error::Could not resolve deployed $VAULT_NAME image digest from pod status"
+              exit 1
+            fi
+            echo "$VAULT_NAME image digest: $VAULT_DIGEST"
+
+            {
+              echo "$VAULT_DIGEST"
+              echo "component=vault-https"
+              echo "instance=$N"
+              echo "release=$RELEASE"
+              echo "environment=$ENVIRONMENT"
+              echo "dpnCluster=$CLUSTER"
+              echo "imageTag=$IMAGE_TAG"
+            } > "$GITHUB_WORKSPACE/deployed-digest/vault-https-$N-digest.txt"
+
+            echo "Shared Vault $N deployed successfully"
+          done
+
+      - name: Publish Deployed Image Digests
+        uses: actions/upload-artifact@v4
+        with:
+          name: deployed-image-digest
+          path: deployed-digest/
+
+      - name: Vault HTTPS Seal Status Check
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          for i in $(seq 2 "$TOTAL_DPN"); do
+            N=$(printf '%02d' "$i")
+            VAULT_NAME="dpn-vault-https-$N"
+
+            echo "=========================================="
+            echo " $VAULT_NAME — POD / SERVICE / SEAL STATUS"
+            echo "=========================================="
+            kubectl get pods -n "$NAMESPACE" -l "app=$VAULT_NAME" -o wide
+            kubectl get svc -n "$NAMESPACE" -l "app=$VAULT_NAME"
+
+            VAULT_POD=$(kubectl get pod -n "$NAMESPACE" -l "app=$VAULT_NAME" \
+              -o jsonpath='{.items[0].metadata.name}')
+
+            echo "Pod: $VAULT_POD"
+            kubectl exec -n "$NAMESPACE" "$VAULT_POD" -- \
+              sh -c 'VAULT_ADDR=https://127.0.0.1:8200 VAULT_SKIP_VERIFY=true vault status || true'
+          done
+
+          echo "Verification complete"
+
+      - name: Vault Init (per shared Vault)
+        if: ${{ inputs.runVaultInit }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          INIT_DIR="${RUNNER_TEMP}/vault-init"
+          mkdir -p "$INIT_DIR"
+          echo "INIT_DIR=${INIT_DIR}" >> "$GITHUB_ENV"
+          chmod +x "$VAULT_INIT_SCRIPT"
+
+          for i in $(seq 2 "$TOTAL_DPN"); do
+            N=$(printf '%02d' "$i")
+            echo "=========================================="
+            echo " VAULT INIT — dpn-vault-https-$N (root token -> VAULT-TOKEN-$N)"
+            echo "=========================================="
+            # The root token is always stored in the secrets backend for shared Vaults:
+            # the load-bundle / AppRole workflows read it back from there.
+            NAMESPACE="$NAMESPACE" \
+            KV_MOUNT="$KV_MOUNT" \
+            CLOUD="$CLOUD" \
+            AKV_NAME="${KEY_VAULT_NAME:-}" \
+            STORE_ROOT_TOKEN=true \
+            VAULT_POD_LABEL="app=dpn-vault-https-$N" \
+            SECRET_NAME="VAULT-TOKEN-$N" \
+            AWS_SECRET_NAME="$SECRET_PREFIX/vault-https-$N/VAULT_TOKEN" \
+            INIT_FILE="$INIT_DIR/vault-init-$N.txt" \
+            bash "$VAULT_INIT_SCRIPT"
+
+            if [ ! -f "$INIT_DIR/vault-init-$N.txt" ]; then
+              echo "dpn-vault-https-$N was already initialized — no init file generated on this run." \
+                > "$INIT_DIR/vault-init-$N.txt"
+            fi
+          done
+
+      - name: Ensure Init Files Exist
+        if: ${{ always() && inputs.runVaultInit }}
+        shell: bash
+        run: |
+          mkdir -p "${RUNNER_TEMP}/vault-init"
+          if [ -z "$(ls -A "${RUNNER_TEMP}/vault-init")" ]; then
+            echo "Vault init did not produce any output on this run." \
+              > "${RUNNER_TEMP}/vault-init/vault-init-none.txt"
+          fi
+
+      # WARNING: this artifact can contain the Vault root tokens + recovery keys.
+      # Download it, store the material in a secure vault, then delete the artifact.
+      - name: Publish Init Files (root tokens + recovery keys, one file per shared Vault)
+        if: ${{ always() && inputs.runVaultInit }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: shared-vault-init-output-${{ inputs.environment }}-${{ inputs.cluster }}
+          path: ${{ runner.temp }}/vault-init/
+          retention-days: 1

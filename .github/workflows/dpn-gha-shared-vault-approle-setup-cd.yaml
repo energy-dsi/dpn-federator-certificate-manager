@@ -1,0 +1,384 @@
+name: DPN CD - Shared DPN Vault AppRole Setup
+
+# =============================================================================
+# DPN CD - Shared Vault AppRole Setup (N instances)
+# GitHub Actions parity for ADO shared-dpn/shared-vault-approle-setup-cd.yaml.
+#
+# For each shared Vault dpn-vault-https-02 .. -<N> (primary untouched): runs
+# vault/setup-approle.sh + vault/certificate-manager-policy.hcl in the pod using
+# that Vault's root token, then publishes the generated secret-id (never printed):
+#   Azure Key Vault : VAULT-APPROLE-SECRET-ID-0N (expires +355 days — governance requires
+#                     an expiry; the AppRole secret-id itself does not expire, so RE-RUN
+#                     before the Key Vault copy does)
+#   AWS Secrets Mgr : dpn/<env>-<cluster>/certificate-manager-0N/VAULT_APPROLE_SECRET_ID
+#                     (+ VAULT_APPROLE_ROLE_ID_0N, which dpn-gha-shared-certificate-manager-cd
+#                     injects automatically on AWS)
+# Every role-id (not sensitive) is collected into the 'shared-dpn-approle-role-ids'
+# artifact. On Azure, put each into charts/certificate-manager/values/azure/<env>-<cluster>-0N.yaml
+# under vault.appRole.roleId before running the shared certificate-manager CD.
+#
+# Root token read from: Key Vault VAULT-TOKEN-0N, or Secrets Manager
+# dpn/<env>-<cluster>/vault-https-0N/VAULT_TOKEN (stored by shared vault-https CD Vault Init).
+# Jobs: guard -> setup (GitHub environment <cloud>-<environment>-<cluster> (e.g. aws-dev-dpn01) = approval gate).
+# =============================================================================
+
+on:
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: "Select Environment"
+        required: true
+        default: "dev"
+        type: choice
+        options:
+          - dev
+          - test
+
+      cluster:
+        description: "Target DPN Cluster"
+        required: true
+        default: "dpn01"
+        type: choice
+        options:
+          - dpn01
+          - dpn02
+
+      cloud:
+        description: "Target Cloud Provider"
+        required: true
+        default: "aws"
+        type: choice
+        options:
+          - azure
+          - aws
+          - gcp
+
+      totalDpnCount:
+        description: "Total DPNs INCLUDING the primary (e.g. 3 = primary + shared 02, 03). Minimum 2. Only shared instances 02..N are touched; the primary is never changed"
+        required: true
+        default: "2"
+        type: string
+
+env:
+  HUB_ROLE_ARN: <<your specific value>>
+  PARAMETERS_FILE: .github/config/${{ inputs.cloud }}/${{ inputs.environment }}-${{ inputs.cluster }}.json
+  CLOUD: ${{ inputs.cloud }}
+  ENVIRONMENT: ${{ inputs.environment }}
+  CLUSTER: ${{ inputs.cluster }}
+  SECRET_PREFIX: dpn/${{ inputs.environment }}-${{ inputs.cluster }}
+  TOTAL_DPN: ${{ inputs.totalDpnCount }}
+  VAULT_VALUES_PREFIX: charts/vault-https/values/${{ inputs.cloud }}/${{ inputs.environment }}-${{ inputs.cluster }}
+  CM_VALUES_PREFIX: charts/certificate-manager/values/${{ inputs.cloud }}/${{ inputs.environment }}-${{ inputs.cluster }}
+  SETUP_SCRIPT: vault/setup-approle.sh
+  POLICY_FILE: vault/certificate-manager-policy.hcl
+
+permissions:
+  id-token: write
+  contents: read
+
+jobs:
+  guard:
+    name: Guard (DPN count + shared values files)
+    runs-on: [self-hosted, vmss]
+    steps:
+      - name: Applied Parameters
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          echo "environment=$ENVIRONMENT"
+          echo "cluster=$CLUSTER"
+          echo "cloud=$CLOUD"
+          echo "totalDpnCount=$TOTAL_DPN"
+
+          FAILED=0
+          check_whitespace() {
+            local name="$1" value="$2"
+            if [ "$value" != "$(printf '%s' "$value" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')" ]; then
+              echo "::error::Input '$name' has leading/trailing whitespace: '$value'"
+              FAILED=1
+            fi
+          }
+          [ "$FAILED" -eq 0 ] || exit 1
+
+      - name: Validate totalDpnCount
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! [[ "$TOTAL_DPN" =~ ^[0-9]+$ ]] || [ "$TOTAL_DPN" -lt 2 ]; then
+            echo "::error::totalDpnCount must be 2 or more (it counts the primary): got '$TOTAL_DPN'."
+            echo "::error::Example: 3 = primary + shared 02, 03."
+            exit 1
+          fi
+          echo "Guard passed: '$ENVIRONMENT' / '$CLUSTER', shared instances 02..$(printf '%02d' "$TOTAL_DPN")."
+
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Read Deployment Config
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          if [ ! -f "${PARAMETERS_FILE}" ]; then
+            echo "ERROR: ${PARAMETERS_FILE} not found!"
+            exit 1
+          fi
+
+          echo "Loading config from ${PARAMETERS_FILE}"
+          for key in $(jq -r 'keys_unsorted[]' "${PARAMETERS_FILE}"); do
+            value=$(jq -r ".\"$key\"" "${PARAMETERS_FILE}")
+            echo "${key}=${value}" >> "$GITHUB_ENV"
+            echo "Set ${key}"
+          done
+
+      - name: Check Shared DPN Values Files
+        shell: bash
+        run: |
+          set -uo pipefail
+          FAILED=0
+          for i in $(seq 2 "$TOTAL_DPN"); do
+            N=$(printf '%02d' "$i")
+            F="$VAULT_VALUES_PREFIX-$N.yaml"
+            if [ ! -f "$F" ]; then
+              echo "::error::Values file not present for shared DPN $N: $F"
+              FAILED=1
+              continue
+            fi
+            echo "  [OK] shared DPN $N -> $F"
+          done
+          for f in "$SETUP_SCRIPT" "$POLICY_FILE"; do
+            [ -f "$f" ] || { echo "::error::$f not found"; FAILED=1; }
+          done
+          if [ "$FAILED" -ne 0 ]; then
+            echo "::error::Shared DPN values file(s) missing — so exiting. No AppRole was created."
+            exit 1
+          fi
+
+  setup:
+    name: Setup AppRole per shared Vault
+    needs: guard
+    runs-on: [self-hosted, vmss]
+    # Azure's GitHub Environments are named "<environment>-<cluster>" (no cloud
+    # prefix, e.g. "test-dpn01"); AWS/GCP environments keep the cloud prefix
+    # (e.g. "aws-test-dpn01", "gcp-test-dpn01").
+    environment: ${{ inputs.cloud == 'azure' && format('{0}-{1}', inputs.environment, inputs.cluster) || format('{0}-{1}-{2}', inputs.cloud, inputs.environment, inputs.cluster) }}
+    steps:
+      - name: Applied Parameters
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          echo "environment=$ENVIRONMENT"
+          echo "cluster=$CLUSTER"
+          echo "cloud=$CLOUD"
+          echo "totalDpnCount=$TOTAL_DPN"
+
+          FAILED=0
+          check_whitespace() {
+            local name="$1" value="$2"
+            if [ "$value" != "$(printf '%s' "$value" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')" ]; then
+              echo "::error::Input '$name' has leading/trailing whitespace: '$value'"
+              FAILED=1
+            fi
+          }
+          [ "$FAILED" -eq 0 ] || exit 1
+
+      - name: Validate totalDpnCount
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! [[ "$TOTAL_DPN" =~ ^[0-9]+$ ]] || [ "$TOTAL_DPN" -lt 2 ]; then
+            echo "::error::totalDpnCount must be 2 or more (it counts the primary): got '$TOTAL_DPN'."
+            echo "::error::Example: 3 = primary + shared 02, 03."
+            exit 1
+          fi
+          echo "Guard passed: '$ENVIRONMENT' / '$CLUSTER', shared instances 02..$(printf '%02d' "$TOTAL_DPN")."
+
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Read Deployment Config
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          if [ ! -f "${PARAMETERS_FILE}" ]; then
+            echo "ERROR: ${PARAMETERS_FILE} not found!"
+            exit 1
+          fi
+
+          echo "Loading config from ${PARAMETERS_FILE}"
+          for key in $(jq -r 'keys_unsorted[]' "${PARAMETERS_FILE}"); do
+            value=$(jq -r ".\"$key\"" "${PARAMETERS_FILE}")
+            echo "${key}=${value}" >> "$GITHUB_ENV"
+            echo "Set ${key}"
+          done
+
+      - name: Cloud Login
+        uses: ./.github/actions/cloud-login
+        with:
+          cloud: ${{ inputs.cloud }}
+          hub-role-arn: ${{ env.HUB_ROLE_ARN }}
+          azure-client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          azure-tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          aws-region: ${{ env.AWS_REGION }}
+          aws-account-id: ${{ env.AWS_ACCOUNT_ID }}
+          eks-cluster: ${{ env.EKS_CLUSTER }}
+
+      - name: Verify Cluster Access
+        shell: bash
+        run: |
+          set -euo pipefail
+          kubectl get ns >/dev/null
+          echo "Cluster context ready"
+
+      - name: Setup AppRole + publish secret-id per shared Vault
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          # Cloud-agnostic secrets backend: Azure Key Vault (hyphenated names) or
+          # AWS Secrets Manager (dpn/<env>-<cluster>/<component>/<UNDERSCORED_NAME>).
+          secret_get() { # $1 = Key Vault name, $2 = Secrets Manager name
+            case "$CLOUD" in
+              aws)   aws secretsmanager get-secret-value --secret-id "$2" --query SecretString --output text 2>/dev/null || true ;;
+              azure) az keyvault secret show --vault-name "$KEY_VAULT_NAME" --name "$1" --query value -o tsv 2>/dev/null || true ;;
+              *)     echo "::error::cloud '$CLOUD' has no secrets backend wired for these workflows" >&2; return 1 ;;
+            esac
+          }
+
+          secret_put() { # $1 = Key Vault name, $2 = Secrets Manager name, $3 = value, $4 = Key Vault expiry (optional)
+            case "$CLOUD" in
+              aws)
+                if aws secretsmanager describe-secret --secret-id "$2" >/dev/null 2>&1; then
+                  aws secretsmanager put-secret-value --secret-id "$2" --secret-string "$3" >/dev/null
+                else
+                  aws secretsmanager create-secret --name "$2" --secret-string "$3" >/dev/null
+                fi ;;
+              azure)
+                az keyvault secret set --vault-name "$KEY_VAULT_NAME" --name "$1" --value "$3" \
+                  ${4:+--expires "$4"} --output none ;;
+              *) echo "::error::cloud '$CLOUD' has no secrets backend wired for these workflows" >&2; return 1 ;;
+            esac
+          }
+
+          OUT_DIR="$RUNNER_TEMP/approle-role-ids"
+          OUT_FILE="$OUT_DIR/shared-dpn-approle-role-ids.txt"
+          mkdir -p "$OUT_DIR"
+          {
+            echo "# Shared DPN AppRole role-ids (NOT sensitive)"
+            echo "# Environment : $ENVIRONMENT"
+            echo "# Cluster     : $CLUSTER"
+            echo "# Cloud       : $CLOUD"
+            echo "# Run         : $GITHUB_RUN_ID"
+            echo "#"
+            if [ "$CLOUD" = "azure" ]; then
+              echo "# Put each role-id MANUALLY into the values file shown, under vault.appRole.roleId,"
+              echo "# (vault.authentication: APPROLE) then run the shared certificate-manager CD."
+              echo "# Secret-ids are in Key Vault ${KEY_VAULT_NAME} as VAULT-APPROLE-SECRET-ID-0N (never printed)."
+            else
+              echo "# Role-ids are also stored in Secrets Manager (VAULT_APPROLE_ROLE_ID_0N) and are"
+              echo "# injected by the shared certificate-manager CD; secret-ids are never printed."
+            fi
+            echo ""
+          } > "$OUT_FILE"
+
+          UUID='[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}'
+          EXPIRY="$(date -u -d '+355 days' '+%Y-%m-%d')T00:00:00Z"
+
+          for i in $(seq 2 "$TOTAL_DPN"); do
+            N=$(printf '%02d' "$i")
+            VAULT_NAME="dpn-vault-https-$N"
+
+            echo "=========================================="
+            echo " SHARED DPN $N — RESOLVE VAULT POD ($VAULT_NAME)"
+            echo "=========================================="
+            POD=$(kubectl get pod -n "$NAMESPACE" -l "app=$VAULT_NAME" \
+              -o jsonpath='{.items[0].metadata.name}')
+            if [ -z "$POD" ]; then
+              echo "::error::No vault pod found (app=$VAULT_NAME) in namespace $NAMESPACE."
+              echo "::error::Run the shared vault-https CD (totalDpnCount >= $i) first."
+              exit 1
+            fi
+            echo "Using vault pod: $POD"
+
+            echo "------------------------------------------"
+            echo " FETCH ADMIN TOKEN FROM SECRETS BACKEND (instance $N)"
+            echo "------------------------------------------"
+            VAULT_TOKEN=$(secret_get "VAULT-TOKEN-$N" "$SECRET_PREFIX/vault-https-$N/VAULT_TOKEN")
+            if [ -z "$VAULT_TOKEN" ]; then
+              echo "::error::Root token for instance $N not found in the $CLOUD secrets backend."
+              exit 1
+            fi
+            echo "::add-mask::$VAULT_TOKEN"
+            echo "Admin token retrieved."
+
+            echo "------------------------------------------"
+            echo " COPY SETUP SCRIPT + POLICY INTO POD"
+            echo "------------------------------------------"
+            kubectl cp "$SETUP_SCRIPT" "$NAMESPACE/$POD:/tmp/setup-approle.sh"
+            kubectl cp "$POLICY_FILE" "$NAMESPACE/$POD:/tmp/certificate-manager-policy.hcl"
+
+            echo "------------------------------------------"
+            echo " RUN setup-approle.sh (output captured, NOT logged)"
+            echo "------------------------------------------"
+            # setup-approle.sh prints the secret-id, so capture its output into a
+            # variable and never echo it. Parse role_id (1st UUID) + secret_id (2nd).
+            SETUP_OUT=$(kubectl exec -n "$NAMESPACE" "$POD" -- sh -c "
+              tr -d '\r' < /tmp/setup-approle.sh > /tmp/sa.sh &&
+              VAULT_ADDR='https://127.0.0.1:8200' VAULT_SKIP_VERIFY='true' VAULT_TOKEN='$VAULT_TOKEN' sh /tmp/sa.sh
+            " 2>&1 || true)
+            ROLE_ID=$(printf '%s\n' "$SETUP_OUT"   | grep -ioE "$UUID" | sed -n 1p || true)
+            SECRET_ID=$(printf '%s\n' "$SETUP_OUT" | grep -ioE "$UUID" | sed -n 2p || true)
+            if [ -z "$ROLE_ID" ] || [ -z "$SECRET_ID" ]; then
+              echo "::error::Could not parse role_id/secret_id from setup-approle.sh output ($VAULT_NAME)."
+              echo "::error::Check that $VAULT_NAME is unsealed and the root token for instance $N is valid."
+              exit 1
+            fi
+            echo "::add-mask::$SECRET_ID"
+            echo "AppRole role + policy configured; role_id + secret_id obtained."
+
+            echo "------------------------------------------"
+            echo " PUBLISH secret-id TO $CLOUD SECRETS BACKEND (instance $N)"
+            echo "------------------------------------------"
+            if [ "$CLOUD" = "azure" ]; then
+              secret_put "VAULT-APPROLE-SECRET-ID-$N" "" "$SECRET_ID" "$EXPIRY"
+              DEST="Key Vault ${KEY_VAULT_NAME} / VAULT-APPROLE-SECRET-ID-$N (expires $EXPIRY)"
+            else
+              secret_put "" "$SECRET_PREFIX/certificate-manager-$N/VAULT_APPROLE_SECRET_ID" "$SECRET_ID"
+              # role_id is not sensitive; stored so the shared certificate-manager CD can inject it.
+              secret_put "" "$SECRET_PREFIX/certificate-manager-$N/VAULT_APPROLE_ROLE_ID" "$ROLE_ID"
+              DEST="Secrets Manager $SECRET_PREFIX/certificate-manager-$N/VAULT_APPROLE_SECRET_ID"
+            fi
+            echo "Stored secret-id in $DEST."
+
+            echo "------------------------------------------"
+            echo " CLEANUP POD TEMP FILES"
+            echo "------------------------------------------"
+            kubectl exec -n "$NAMESPACE" "$POD" -- rm -f \
+              /tmp/setup-approle.sh /tmp/certificate-manager-policy.hcl /tmp/sa.sh || true
+
+            {
+              echo "vault $N role id : $ROLE_ID"
+              echo "  vault         : $VAULT_NAME"
+              echo "  values file   : $CM_VALUES_PREFIX-$N.yaml  (vault.appRole.roleId)"
+              echo "  secret-id     : $DEST"
+              echo ""
+            } >> "$OUT_FILE"
+
+            echo "Shared DPN $N: role_id = $ROLE_ID"
+            unset VAULT_TOKEN SECRET_ID
+          done
+
+          echo ""
+          echo "=========================================================================="
+          echo " ROLE-IDS (also published as artifact 'shared-dpn-approle-role-ids')"
+          echo "=========================================================================="
+          cat "$OUT_FILE"
+
+      - name: Publish Role-ID Artifact (vault 02, 03, ... role ids)
+        uses: actions/upload-artifact@v4
+        with:
+          name: shared-dpn-approle-role-ids
+          path: ${{ runner.temp }}/approle-role-ids/

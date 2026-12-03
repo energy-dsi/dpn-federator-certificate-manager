@@ -1,0 +1,16 @@
+image:
+  repository: "<<your specific value>>/vault"
+
+seal:
+  azureKeyVault:
+    tenantId: "<<your specific value>>"
+    clientId: "<<your specific value>>"
+    keyVaultName: "<<your specific value>>"
+    keyName: "vault-unseal-key"
+
+persistence:
+  size: 5Gi
+  storageClassName: default
+
+vault:
+  tlsDisable: true

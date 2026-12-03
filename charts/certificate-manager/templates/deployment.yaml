@@ -1,0 +1,142 @@
+{{- $name := include "certificate-manager.name" . }}
+# =============================================================================
+# Certificate Manager — Deployment
+#
+# - Runs as non-root (uid 10001)
+# - No shared file share: the mTLS keystore/truststore are built IN MEMORY from
+#   the certificate material in Vault (MtlsHttpClientBuilder), so nothing is
+#   written to disk and no PV/PVC is required.
+# - Reads config from ConfigMap; secrets from Secret (or existingSecret)
+# =============================================================================
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $name }}
+  namespace: {{ .Values.namespace }}
+  labels:
+    {{- include "certificate-manager.labels" . | nindent 4 }}
+spec:
+  replicas: {{ .Values.replicaCount }}
+  selector:
+    matchLabels:
+      {{- include "certificate-manager.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "certificate-manager.labels" . | nindent 8 }}
+    spec:
+{{- if and (eq (.Values.cloudProvider | default "azure") "aws") (or .Values.serviceAccount.create .Values.serviceAccount.name) }}
+      serviceAccountName: {{ .Values.serviceAccount.name }}
+{{- else }}
+      # No serviceAccountName — no workload identity required
+{{- end }}
+      {{- if .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml .Values.imagePullSecrets | nindent 8 }}
+      {{- else if .Values.imagePullSecret }}
+      imagePullSecrets:
+        - name: {{ .Values.imagePullSecret }}
+      {{- end }}
+      securityContext:
+        {{- toYaml .Values.podSecurityContext | nindent 8 }}
+
+      containers:
+        - name: certificate-manager
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+
+          securityContext:
+            {{- toYaml .Values.containerSecurityContext | nindent 12 }}
+
+          env:
+            - name: JAVA_OPTS
+              value: {{ .Values.javaOpts | quote }}
+            # Was synced independently via dpn-certificate-manager-kv-secrets from the
+            # same Key Vault TRUSTSTORE-PASSWORD object every other DPN component also
+            # needs - now read directly from tls-auth-secret (created once by
+            # dpn-tls-cd.yaml) instead of a redundant per-component Key Vault re-sync.
+            - name: VAULT_SSL_TRUST_STORE_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: tls-auth-secret
+                  key: TRUSTSTORE_PASSWORD
+            - name: OTEL_TRUSTSTORE_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: tls-auth-secret
+                  key: TRUSTSTORE_PASSWORD
+            # dpn-service-client's secret - the SAME pre-existing Secret the sibling
+            # dpn-federator-gateway repo already reads for this client (Redis-gating/Kafka
+            # auth). No new secret to provision.
+            {{- if .Values.otel.oauth2.enabled }}
+            - name: OTEL_OAUTH2_CLIENT_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: dpn-keycloak-secrets
+                  key: KC_SERVICE_CLIENT_SECRET
+            # Same truststore/password as OTEL_TRUSTSTORE_PASSWORD above - dpn-keycloak's
+            # server cert chains to the same dpn-root CA already trusted there.
+            - name: OTEL_OAUTH2_TRUSTSTORE_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: tls-auth-secret
+                  key: TRUSTSTORE_PASSWORD
+            {{- end }}
+            - name: JAVA_TOOL_OPTIONS
+              value: -XX:-UseBASE64Intrinsics
+          envFrom:
+            - configMapRef:
+                name: {{ $name }}-config
+            - secretRef:
+                name: {{ include "certificate-manager.secretName" . }}
+
+          volumeMounts:
+            - name: tmp
+              mountPath: /app/tmp
+            - name: logs
+              mountPath: /app/logs
+            - name: kv-secrets-store
+              mountPath: /mnt/secrets
+              readOnly: true
+            {{- if .Values.vaultTruststore.secretName }}
+            - name: vault-truststore
+              mountPath: {{ .Values.vaultTruststore.mountPath }}
+              readOnly: true
+            {{- end }}
+
+          livenessProbe:
+            exec:
+              command:
+                - sh
+                - -c
+                - "pgrep -f app.jar > /dev/null"
+            initialDelaySeconds: {{ .Values.livenessProbe.initialDelaySeconds }}
+            periodSeconds: {{ .Values.livenessProbe.periodSeconds }}
+            failureThreshold: {{ .Values.livenessProbe.failureThreshold }}
+
+          readinessProbe:
+            exec:
+              command:
+                - sh
+                - -c
+                - "pgrep -f app.jar > /dev/null"
+            initialDelaySeconds: {{ .Values.readinessProbe.initialDelaySeconds }}
+            periodSeconds: {{ .Values.readinessProbe.periodSeconds }}
+            failureThreshold: {{ .Values.readinessProbe.failureThreshold }}
+
+      volumes:
+        - name: tmp
+          emptyDir: {}
+        - name: logs
+          emptyDir: {}
+        {{- if .Values.vaultTruststore.secretName }}
+        - name: vault-truststore
+          secret:
+            secretName: {{ .Values.vaultTruststore.secretName }}
+        {{- end }}
+        - name: kv-secrets-store
+          csi:
+            driver: secrets-store.csi.k8s.io
+            readOnly: true
+            volumeAttributes:
+              secretProviderClass: {{ $name }}-kv-secrets

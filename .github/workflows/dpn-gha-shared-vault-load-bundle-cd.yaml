@@ -1,0 +1,392 @@
+name: DPN CD - Shared DPN Vault Load Cert Bundle
+
+# =============================================================================
+# DPN CD - Shared Vault Load Cert Bundle (N instances)
+# GitHub Actions parity for ADO shared-dpn/shared-vault-load-bundle-cd.yaml.
+#
+# Loads each shared DPN organisation's DSM-signed client certificate bundle into its
+# OWN Vault (dpn-vault-https-02 .. -<N>) so that instance's certificate-manager can
+# build its keystore/truststore and self-enrol. The primary Vault is NEVER touched —
+# use dpn-gha-vault-load-bundle-cd.yaml.
+#
+# ADO used Library > Secure Files (bootstrap-0N.key, certificate-0N.pem, ca-chain-0N.pem).
+# GitHub has no Secure Files, so provide three Actions secrets PER instance 0N on the
+# GitHub environment <environment>-<cluster> for azure (e.g. dev-dpn01), or
+# <cloud>-<environment>-<cluster> for aws/gcp (e.g. aws-dev-dpn01); the value is the exact file content:
+#   BOOTSTRAP_KEY_0N      <- private key       (e.g. gh secret set BOOTSTRAP_KEY_02 --env dev-dpn01 < bootstrap-02.key)
+#   CERTIFICATE_PEM_0N    <- signed certificate (certificate-0N.pem)
+#   CA_CHAIN_PEM_0N       <- CA chain           (ca-chain-0N.pem)
+# Supports shared instances up to 20 (totalDpnCount <= 20), as the ADO pipeline did.
+#
+# Root token per instance: Key Vault VAULT-TOKEN-0N, or Secrets Manager
+# dpn/<env>-<cluster>/vault-https-0N/VAULT_TOKEN (stored by shared vault-https CD Vault Init).
+# Writes pki-client/node-net/client/{keypair,certificate,ca-chain} in each Vault.
+# Prerequisite: shared vault-https CD run (Vaults deployed, UNSEALED, KV v2 at pki-client).
+# Jobs: guard -> load (GitHub environment <environment>-<cluster> for azure, <cloud>-<environment>-<cluster>
+# for aws/gcp = approval gate).
+# =============================================================================
+
+on:
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: "Select Environment"
+        required: true
+        default: "dev"
+        type: choice
+        options:
+          - dev
+          - test
+
+      cluster:
+        description: "Target DPN Cluster"
+        required: true
+        default: "dpn01"
+        type: choice
+        options:
+          - dpn01
+          - dpn02
+
+      cloud:
+        description: "Target Cloud Provider"
+        required: true
+        default: ""
+        type: choice
+        options:
+          - azure
+          - aws
+
+      totalDpnCount:
+        description: "Total DPNs INCLUDING the primary (e.g. 3 = primary + shared 02, 03). Minimum 2. Only shared instances 02..N are touched; the primary is never changed"
+        required: true
+        default: "2"
+        type: string
+
+env:
+  HUB_ROLE_ARN: <<your specific value>>
+  PARAMETERS_FILE: .github/config/${{ inputs.cloud }}/${{ inputs.environment }}-${{ inputs.cluster }}.json
+  CLOUD: ${{ inputs.cloud }}
+  ENVIRONMENT: ${{ inputs.environment }}
+  CLUSTER: ${{ inputs.cluster }}
+  SECRET_PREFIX: dpn/${{ inputs.environment }}-${{ inputs.cluster }}
+  TOTAL_DPN: ${{ inputs.totalDpnCount }}
+  VAULT_VALUES_PREFIX: charts/vault-https/values/${{ inputs.cloud }}/${{ inputs.environment }}-${{ inputs.cluster }}
+  LOAD_SCRIPT: .github/config/scripts/load-bootstrap-bundle.sh
+  KV_MOUNT: pki-client
+  KV_BASE: node-net/client
+  MAX_SHARED_INSTANCE: "20"
+
+permissions:
+  id-token: write
+  contents: read
+
+jobs:
+  guard:
+    name: Guard (DPN count + shared values files)
+    runs-on: [self-hosted, vmss]
+    steps:
+      - name: Applied Parameters
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          echo "environment=$ENVIRONMENT"
+          echo "cluster=$CLUSTER"
+          echo "cloud=$CLOUD"
+          echo "totalDpnCount=$TOTAL_DPN"
+
+          FAILED=0
+          check_whitespace() {
+            local name="$1" value="$2"
+            if [ "$value" != "$(printf '%s' "$value" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')" ]; then
+              echo "::error::Input '$name' has leading/trailing whitespace: '$value'"
+              FAILED=1
+            fi
+          }
+          [ "$FAILED" -eq 0 ] || exit 1
+
+      - name: Validate totalDpnCount
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! [[ "$TOTAL_DPN" =~ ^[0-9]+$ ]] || [ "$TOTAL_DPN" -lt 2 ]; then
+            echo "::error::totalDpnCount must be 2 or more (it counts the primary): got '$TOTAL_DPN'."
+            echo "::error::Example: 3 = primary + shared 02, 03."
+            exit 1
+          fi
+          echo "Guard passed: '$ENVIRONMENT' / '$CLUSTER', shared instances 02..$(printf '%02d' "$TOTAL_DPN")."
+
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Read Deployment Config
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          if [ ! -f "${PARAMETERS_FILE}" ]; then
+            echo "ERROR: ${PARAMETERS_FILE} not found!"
+            exit 1
+          fi
+
+          echo "Loading config from ${PARAMETERS_FILE}"
+          for key in $(jq -r 'keys_unsorted[]' "${PARAMETERS_FILE}"); do
+            value=$(jq -r ".\"$key\"" "${PARAMETERS_FILE}")
+            echo "${key}=${value}" >> "$GITHUB_ENV"
+            echo "Set ${key}"
+          done
+
+      - name: Check Shared DPN Values Files
+        shell: bash
+        run: |
+          set -uo pipefail
+          if [ "$TOTAL_DPN" -gt "$MAX_SHARED_INSTANCE" ]; then
+            echo "::error::This workflow supports shared instances up to $MAX_SHARED_INSTANCE (totalDpnCount <= $MAX_SHARED_INSTANCE)."
+            exit 1
+          fi
+
+          FAILED=0
+          for i in $(seq 2 "$TOTAL_DPN"); do
+            N=$(printf '%02d' "$i")
+            F="$VAULT_VALUES_PREFIX-$N.yaml"
+            if [ ! -f "$F" ]; then
+              echo "::error::Values file not present for shared DPN $N: $F"
+              FAILED=1
+              continue
+            fi
+            echo "  [OK] shared DPN $N -> $F"
+          done
+
+          if [ "$FAILED" -ne 0 ]; then
+            echo "::error::Shared DPN values file(s) missing — so exiting. Nothing was loaded."
+            exit 1
+          fi
+
+  load:
+    name: Load cert bundles into shared Vaults
+    needs: guard
+    runs-on: [self-hosted, vmss]
+    environment: ${{ inputs.cloud == 'azure' && format('{0}-{1}', inputs.environment, inputs.cluster) || format('{0}-{1}-{2}', inputs.cloud, inputs.environment, inputs.cluster) }}
+    steps:
+      - name: Applied Parameters
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          echo "environment=$ENVIRONMENT"
+          echo "cluster=$CLUSTER"
+          echo "cloud=$CLOUD"
+          echo "totalDpnCount=$TOTAL_DPN"
+
+          FAILED=0
+          check_whitespace() {
+            local name="$1" value="$2"
+            if [ "$value" != "$(printf '%s' "$value" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')" ]; then
+              echo "::error::Input '$name' has leading/trailing whitespace: '$value'"
+              FAILED=1
+            fi
+          }
+          [ "$FAILED" -eq 0 ] || exit 1
+
+      - name: Validate totalDpnCount
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! [[ "$TOTAL_DPN" =~ ^[0-9]+$ ]] || [ "$TOTAL_DPN" -lt 2 ]; then
+            echo "::error::totalDpnCount must be 2 or more (it counts the primary): got '$TOTAL_DPN'."
+            echo "::error::Example: 3 = primary + shared 02, 03."
+            exit 1
+          fi
+          echo "Guard passed: '$ENVIRONMENT' / '$CLUSTER', shared instances 02..$(printf '%02d' "$TOTAL_DPN")."
+
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Read Deployment Config
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          if [ ! -f "${PARAMETERS_FILE}" ]; then
+            echo "ERROR: ${PARAMETERS_FILE} not found!"
+            exit 1
+          fi
+
+          echo "Loading config from ${PARAMETERS_FILE}"
+          for key in $(jq -r 'keys_unsorted[]' "${PARAMETERS_FILE}"); do
+            value=$(jq -r ".\"$key\"" "${PARAMETERS_FILE}")
+            echo "${key}=${value}" >> "$GITHUB_ENV"
+            echo "Set ${key}"
+          done
+
+      - name: Cloud Login
+        uses: ./.github/actions/cloud-login
+        with:
+          cloud: ${{ inputs.cloud }}
+          hub-role-arn: ${{ env.HUB_ROLE_ARN }}
+          azure-client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          azure-tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          aws-region: ${{ env.AWS_REGION }}
+          aws-account-id: ${{ env.AWS_ACCOUNT_ID }}
+          eks-cluster: ${{ env.EKS_CLUSTER }}
+
+      - name: EKS Context
+        if: ${{ inputs.cloud == 'aws' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          aws eks update-kubeconfig \
+            --region "$AWS_REGION" \
+            --name "$EKS_CLUSTER"
+
+          if ! timeout 30 kubectl get ns >/dev/null; then
+            echo "::error::Could not reach the EKS API server for $EKS_CLUSTER within 30s."
+            echo "::error::This is almost always a network-reachability issue (runner not routed to this cluster's VPC), not a workflow bug."
+
+            echo "::group::DEBUG - cluster describe"
+            aws eks describe-cluster --region "$AWS_REGION" --name "$EKS_CLUSTER" \
+              --query "cluster.{status:status,endpoint:endpoint,endpointPublicAccess:resourcesVpcConfig.endpointPublicAccess,endpointPrivateAccess:resourcesVpcConfig.endpointPrivateAccess,publicAccessCidrs:resourcesVpcConfig.publicAccessCidrs,vpcId:resourcesVpcConfig.vpcId}" || true
+            echo "::endgroup::"
+
+            exit 1
+          fi
+          echo "EKS context ready"
+
+      - name: Verify Cluster Access
+        shell: bash
+        run: |
+          set -euo pipefail
+          kubectl get ns >/dev/null
+          echo "Cluster context ready"
+
+      - name: Validate Bundle Secrets
+        env:
+          SECRETS_JSON: ${{ toJSON(secrets) }}
+        shell: bash
+        run: |
+          set -uo pipefail
+          # Environment-scoped secrets are only visible after the approval gate, so they are
+          # checked here (before any Vault is touched) rather than in the guard job.
+          if [ "$CLOUD" = "azure" ]; then
+            GH_ENV_NAME="${ENVIRONMENT}-${CLUSTER}"
+          else
+            GH_ENV_NAME="${CLOUD}-${ENVIRONMENT}-${CLUSTER}"
+          fi
+          FAILED=0
+          for i in $(seq 2 "$TOTAL_DPN"); do
+            N=$(printf '%02d' "$i")
+            for name in "BOOTSTRAP_KEY_$N" "CERTIFICATE_PEM_$N" "CA_CHAIN_PEM_$N"; do
+              if [ -z "$(printf '%s' "$SECRETS_JSON" | jq -r --arg k "$name" '.[$k] // empty')" ]; then
+                echo "::error::Missing Actions secret $name (environment ${GH_ENV_NAME})"
+                FAILED=1
+              fi
+            done
+          done
+          [ "$FAILED" -eq 0 ] || exit 1
+          echo "All bundle secrets are present for shared instances 02..$(printf '%02d' "$TOTAL_DPN")."
+
+      - name: Load Bundles into Shared Vaults
+        env:
+          SECRETS_JSON: ${{ toJSON(secrets) }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          # Cloud-agnostic secrets backend: Azure Key Vault (hyphenated names) or
+          # AWS Secrets Manager (dpn/<env>-<cluster>/<component>/<UNDERSCORED_NAME>).
+          secret_get() { # $1 = Key Vault name, $2 = Secrets Manager name
+            case "$CLOUD" in
+              aws)   aws secretsmanager get-secret-value --secret-id "$2" --query SecretString --output text 2>/dev/null || true ;;
+              azure) az keyvault secret show --vault-name "$KEY_VAULT_NAME" --name "$1" --query value -o tsv 2>/dev/null || true ;;
+              *)     echo "::error::cloud '$CLOUD' has no secrets backend wired for these workflows" >&2; return 1 ;;
+            esac
+          }
+
+          # Actions secrets are auto-masked in logs, including when read back out of SECRETS_JSON.
+          sec() { printf '%s' "$SECRETS_JSON" | jq -r --arg k "$1" '.[$k] // empty'; }
+          BUNDLE_ROOT="$RUNNER_TEMP/vault-bundle"
+
+          for i in $(seq 2 "$TOTAL_DPN"); do
+            N=$(printf '%02d' "$i")
+            VAULT_NAME="dpn-vault-https-$N"
+            BUNDLE_DIR="$BUNDLE_ROOT/$N"
+            mkdir -p "$BUNDLE_DIR"
+
+            echo "=========================================="
+            echo " SHARED DPN $N — RESOLVE VAULT POD ($VAULT_NAME)"
+            echo "=========================================="
+            POD=$(kubectl get pod -n "$NAMESPACE" -l "app=$VAULT_NAME" \
+              -o jsonpath='{.items[0].metadata.name}')
+            if [ -z "$POD" ]; then
+              echo "::error::No vault pod found (app=$VAULT_NAME) in namespace $NAMESPACE."
+              echo "::error::Run the shared vault-https CD (totalDpnCount >= $i) before loading bundles."
+              exit 1
+            fi
+            echo "Using vault pod: $POD"
+
+            echo "------------------------------------------"
+            echo " FETCH ROOT TOKEN FROM SECRETS BACKEND (instance $N)"
+            echo "------------------------------------------"
+            VAULT_TOKEN=$(secret_get "VAULT-TOKEN-$N" "$SECRET_PREFIX/vault-https-$N/VAULT_TOKEN")
+            if [ -z "$VAULT_TOKEN" ]; then
+              echo "::error::Root token for instance $N not found in the $CLOUD secrets backend."
+              echo "::error::Run the shared vault-https CD Vault Init first so the root token is stored."
+              exit 1
+            fi
+            echo "::add-mask::$VAULT_TOKEN"
+            echo "Root token retrieved."
+
+            echo "------------------------------------------"
+            echo " WRITE BUNDLE TO RUNNER + DERIVE PUBLIC KEY"
+            echo "------------------------------------------"
+            # Secret values are the raw PEM file contents — write them out verbatim.
+            sec "BOOTSTRAP_KEY_$N"   > "$BUNDLE_DIR/bootstrap.key"
+            sec "CERTIFICATE_PEM_$N" > "$BUNDLE_DIR/certificate.pem"
+            sec "CA_CHAIN_PEM_$N"    > "$BUNDLE_DIR/ca-chain.pem"
+            # The Vault container has no openssl, so derive the public key here.
+            openssl rsa -in "$BUNDLE_DIR/bootstrap.key" -pubout > "$BUNDLE_DIR/bootstrap.pub"
+            for f in bootstrap.key bootstrap.pub certificate.pem ca-chain.pem; do
+              [ -s "$BUNDLE_DIR/$f" ] || { echo "::error::$f is empty for instance $N"; exit 1; }
+            done
+            openssl x509 -in "$BUNDLE_DIR/certificate.pem" -noout -subject -issuer -dates
+
+            echo "------------------------------------------"
+            echo " COPY BUNDLE INTO POD"
+            echo "------------------------------------------"
+            kubectl cp "$BUNDLE_DIR/bootstrap.key"       "$NAMESPACE/$POD:/tmp/bootstrap.key"
+            kubectl cp "$BUNDLE_DIR/bootstrap.pub"       "$NAMESPACE/$POD:/tmp/bootstrap.pub"
+            kubectl cp "$BUNDLE_DIR/certificate.pem" "$NAMESPACE/$POD:/tmp/certificate.pem"
+            kubectl cp "$BUNDLE_DIR/ca-chain.pem"    "$NAMESPACE/$POD:/tmp/ca-chain.pem"
+            kubectl cp "$LOAD_SCRIPT"                "$NAMESPACE/$POD:/tmp/load-bootstrap-bundle.sh"
+
+            echo "------------------------------------------"
+            echo " LOAD INTO VAULT $VAULT_NAME"
+            echo "------------------------------------------"
+            if ! kubectl exec -n "$NAMESPACE" "$POD" -- sh -c "
+              tr -d '\r' < /tmp/load-bootstrap-bundle.sh > /tmp/lbb.sh &&
+              KEY_FILE='/tmp/bootstrap.key' PUB_FILE='/tmp/bootstrap.pub' KV_MOUNT='$KV_MOUNT' KV_BASE='$KV_BASE' VAULT_TOKEN='$VAULT_TOKEN' sh /tmp/lbb.sh
+            "; then
+              echo "::error::Failed to load the cert bundle into $VAULT_NAME (pod: $POD)."
+              echo "::error::Common causes: Vault sealed, invalid/expired root token, KV v2 not enabled at $KV_MOUNT."
+              kubectl exec -n "$NAMESPACE" "$POD" -- \
+                sh -c 'VAULT_ADDR=https://127.0.0.1:8200 VAULT_SKIP_VERIFY=true vault status || true' || true
+              kubectl exec -n "$NAMESPACE" "$POD" -- sh -c \
+                "rm -f /tmp/bootstrap.key /tmp/bootstrap.pub /tmp/certificate.pem /tmp/ca-chain.pem /tmp/lbb.sh /tmp/load-bootstrap-bundle.sh" || true
+              exit 1
+            fi
+
+            echo "------------------------------------------"
+            echo " CLEANUP POD TEMP FILES"
+            echo "------------------------------------------"
+            kubectl exec -n "$NAMESPACE" "$POD" -- sh -c "
+              rm -f /tmp/bootstrap.key /tmp/bootstrap.pub /tmp/certificate.pem /tmp/ca-chain.pem \
+                    /tmp/lbb.sh /tmp/load-bootstrap-bundle.sh
+            "
+            rm -rf "$BUNDLE_DIR"
+            unset VAULT_TOKEN
+
+            echo "Shared DPN $N: bootstrap bundle loaded into $VAULT_NAME $KV_MOUNT/$KV_BASE/*."
+          done
+
+          echo "All shared DPN bundles loaded."

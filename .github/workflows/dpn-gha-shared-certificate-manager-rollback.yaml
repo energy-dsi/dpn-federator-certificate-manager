@@ -1,0 +1,383 @@
+name: DPN Rollback - Shared DPN
+
+# =============================================================================
+# DPN Rollback - Shared Certificate Manager / Vault HTTPS (N instances)
+# GitHub Actions parity for ADO shared-dpn/shared-certificate-manager-rollback.yaml.
+#
+# Rolls back shared instances 02..N of one component (certificate-manager releases
+# dpn-certificate-manager-0N, or vault-https releases vault-https-0N). The primary
+# release is NEVER touched.
+#
+# Jobs: discover (lists the last 5 Helm revisions per instance in the job summary) ->
+# rollback (GitHub environment <cloud>-<environment>-<cluster> (e.g. aws-dev-dpn01) = the approval gate; the approver
+# reviews the summary first). Only deployed/superseded revisions are allowed.
+# =============================================================================
+
+on:
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: "Select Environment"
+        required: true
+        default: "dev"
+        type: choice
+        options:
+          - dev
+          - test
+
+      cluster:
+        description: "Target DPN Cluster"
+        required: true
+        default: "dpn01"
+        type: choice
+        options:
+          - dpn01
+          - dpn02
+
+      cloud:
+        description: "Target Cloud Provider"
+        required: true
+        default: ""
+        type: choice
+        options:
+          - azure
+          - aws
+
+      totalDpnCount:
+        description: "Total DPNs INCLUDING the primary (e.g. 3 = primary + shared 02, 03). Minimum 2. Only shared instances 02..N are touched; the primary is never changed"
+        required: true
+        default: "2"
+        type: string
+
+      component:
+        description: "Shared Component to Roll Back"
+        required: true
+        default: ""
+        type: choice
+        options:
+          - certificate-manager
+          - vault-https
+
+      revisions:
+        description: "Optional target revisions per instance, e.g. 02=5,03=7 (blank / unlisted = previous stable revision)"
+        required: false
+        default: ""
+        type: string
+
+env:
+  HUB_ROLE_ARN: <<your specific value>>
+  PARAMETERS_FILE: .github/config/${{ inputs.cloud }}/${{ inputs.environment }}-${{ inputs.cluster }}.json
+  CLOUD: ${{ inputs.cloud }}
+  ENVIRONMENT: ${{ inputs.environment }}
+  CLUSTER: ${{ inputs.cluster }}
+  SECRET_PREFIX: dpn/${{ inputs.environment }}-${{ inputs.cluster }}
+  TOTAL_DPN: ${{ inputs.totalDpnCount }}
+  COMPONENT: ${{ inputs.component }}
+  REVISIONS: ${{ inputs.revisions }}
+
+permissions:
+  id-token: write
+  contents: read
+
+jobs:
+  discover:
+    name: Discover Helm Revisions
+    runs-on: [self-hosted, vmss]
+    # OIDC subject must carry the environment the cloud trust policies are scoped to.
+    environment: ${{ inputs.cloud }}-${{ inputs.environment }}-${{ inputs.cluster }}
+    steps:
+      - name: Applied Parameters
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          echo "environment=$ENVIRONMENT"
+          echo "cluster=$CLUSTER"
+          echo "cloud=$CLOUD"
+          echo "totalDpnCount=$TOTAL_DPN"
+          echo "component=${COMPONENT}"
+          echo "revisions=${REVISIONS}"
+
+          FAILED=0
+          check_whitespace() {
+            local name="$1" value="$2"
+            if [ "$value" != "$(printf '%s' "$value" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')" ]; then
+              echo "::error::Input '$name' has leading/trailing whitespace: '$value'"
+              FAILED=1
+            fi
+          }
+          check_whitespace "component" "${COMPONENT}"
+          check_whitespace "revisions" "${REVISIONS}"
+          [ "$FAILED" -eq 0 ] || exit 1
+
+      - name: Validate totalDpnCount + revisions
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          if ! [[ "$TOTAL_DPN" =~ ^[0-9]+$ ]] || [ "$TOTAL_DPN" -lt 2 ]; then
+            echo "::error::totalDpnCount must be 2 or more (it counts the primary): got '$TOTAL_DPN'."
+            exit 1
+          fi
+          REVS=$(printf '%s' "$REVISIONS" | tr -d '[:space:]')
+          if [ -n "$REVS" ] && ! printf '%s' "$REVS" | grep -qE '^[0-9]{2,}=[0-9]+(,[0-9]{2,}=[0-9]+)*$'; then
+            echo "::error::revisions must look like 02=5,03=7 — got '$REVISIONS'."
+            exit 1
+          fi
+          echo "Guard passed: '$ENVIRONMENT' / '$CLUSTER', $COMPONENT instances 02..$(printf '%02d' "$TOTAL_DPN")."
+
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Read Deployment Config
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          if [ ! -f "${PARAMETERS_FILE}" ]; then
+            echo "ERROR: ${PARAMETERS_FILE} not found!"
+            exit 1
+          fi
+
+          echo "Loading config from ${PARAMETERS_FILE}"
+          for key in $(jq -r 'keys_unsorted[]' "${PARAMETERS_FILE}"); do
+            value=$(jq -r ".\"$key\"" "${PARAMETERS_FILE}")
+            echo "${key}=${value}" >> "$GITHUB_ENV"
+            echo "Set ${key}"
+          done
+
+      - name: Cloud Login
+        uses: ./.github/actions/cloud-login
+        with:
+          cloud: ${{ inputs.cloud }}
+          hub-role-arn: ${{ env.HUB_ROLE_ARN }}
+          azure-client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          azure-tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          aws-region: ${{ env.AWS_REGION }}
+          aws-account-id: ${{ env.AWS_ACCOUNT_ID }}
+          eks-cluster: ${{ env.EKS_CLUSTER }}
+
+      - name: Verify Cluster Access
+        shell: bash
+        run: |
+          set -euo pipefail
+          kubectl get ns >/dev/null
+          echo "Cluster context ready"
+
+      - name: Fetch Last 5 Helm Revisions per Instance
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          case "$COMPONENT" in
+            vault-https) RELEASE_PREFIX="vault-https";            APP_PREFIX="dpn-vault-https" ;;
+            *)           RELEASE_PREFIX="dpn-certificate-manager"; APP_PREFIX="dpn-certificate-manager" ;;
+          esac
+
+          REV_LIST=""
+          MISSING=0
+          for i in $(seq 2 "$TOTAL_DPN"); do
+            RELEASE="$RELEASE_PREFIX-$(printf '%02d' "$i")"
+            if ! helm status "$RELEASE" -n "$NAMESPACE" >/dev/null 2>&1; then
+              echo "::error::$RELEASE is not installed in $NAMESPACE — nothing to roll back."
+              MISSING=1
+              continue
+            fi
+            ENTRIES=$(helm history "$RELEASE" -n "$NAMESPACE" -o json | jq -r '
+              .[-5:][] |
+              "  Revision: \(.revision) | Status: \(.status) | Updated: \(.updated)"
+            ')
+            REV_LIST="${REV_LIST}${RELEASE}:"$'\n'"${ENTRIES}"$'\n'
+          done
+
+          echo "Last 5 revisions per shared instance:"
+          echo "$REV_LIST"
+          {
+            echo "### Shared DPN rollback — $RELEASE_PREFIX-02..$(printf '%02d' "$TOTAL_DPN")"
+            echo ""
+            echo "Target revisions (input): \`${REVISIONS:-<none — previous stable revision>}\`"
+            echo ""
+            echo '```'
+            echo "$REV_LIST"
+            echo '```'
+            echo "Only deployed or superseded revisions are allowed."
+          } >> "$GITHUB_STEP_SUMMARY"
+          [ "$MISSING" -eq 0 ] || exit 1
+
+  rollback:
+    name: Helm Rollback Shared Instances
+    needs: discover
+    runs-on: [self-hosted, vmss]
+    environment: ${{ inputs.cloud }}-${{ inputs.environment }}-${{ inputs.cluster }}
+    steps:
+      - name: Applied Parameters
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          echo "environment=$ENVIRONMENT"
+          echo "cluster=$CLUSTER"
+          echo "cloud=$CLOUD"
+          echo "totalDpnCount=$TOTAL_DPN"
+          echo "component=${COMPONENT}"
+          echo "revisions=${REVISIONS}"
+
+          FAILED=0
+          check_whitespace() {
+            local name="$1" value="$2"
+            if [ "$value" != "$(printf '%s' "$value" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')" ]; then
+              echo "::error::Input '$name' has leading/trailing whitespace: '$value'"
+              FAILED=1
+            fi
+          }
+          check_whitespace "component" "${COMPONENT}"
+          check_whitespace "revisions" "${REVISIONS}"
+          [ "$FAILED" -eq 0 ] || exit 1
+
+      - name: Validate totalDpnCount + revisions
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          if ! [[ "$TOTAL_DPN" =~ ^[0-9]+$ ]] || [ "$TOTAL_DPN" -lt 2 ]; then
+            echo "::error::totalDpnCount must be 2 or more (it counts the primary): got '$TOTAL_DPN'."
+            exit 1
+          fi
+          REVS=$(printf '%s' "$REVISIONS" | tr -d '[:space:]')
+          if [ -n "$REVS" ] && ! printf '%s' "$REVS" | grep -qE '^[0-9]{2,}=[0-9]+(,[0-9]{2,}=[0-9]+)*$'; then
+            echo "::error::revisions must look like 02=5,03=7 — got '$REVISIONS'."
+            exit 1
+          fi
+          echo "Guard passed: '$ENVIRONMENT' / '$CLUSTER', $COMPONENT instances 02..$(printf '%02d' "$TOTAL_DPN")."
+
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Read Deployment Config
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ ! -f "${PARAMETERS_FILE}" ]; then
+            echo "ERROR: ${PARAMETERS_FILE} not found!"
+            exit 1
+          fi
+
+          echo "Loading config from ${PARAMETERS_FILE}"
+          for key in $(jq -r 'keys_unsorted[]' "${PARAMETERS_FILE}"); do
+            value=$(jq -r ".\"$key\"" "${PARAMETERS_FILE}")
+            echo "${key}=${value}" >> "$GITHUB_ENV"
+            echo "Set ${key}"
+          done
+
+      - name: Cloud Login
+        uses: ./.github/actions/cloud-login
+        with:
+          cloud: ${{ inputs.cloud }}
+          hub-role-arn: ${{ env.HUB_ROLE_ARN }}
+          azure-client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          azure-tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          aws-region: ${{ env.AWS_REGION }}
+          aws-account-id: ${{ env.AWS_ACCOUNT_ID }}
+          eks-cluster: ${{ env.EKS_CLUSTER }}
+
+      - name: Verify Cluster Access
+        shell: bash
+        run: |
+          set -euo pipefail
+          kubectl get ns >/dev/null
+          echo "Cluster context ready"
+
+      - name: Execute Safe Rollback per Instance
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          case "$COMPONENT" in
+            vault-https) RELEASE_PREFIX="vault-https";            APP_PREFIX="dpn-vault-https" ;;
+            *)           RELEASE_PREFIX="dpn-certificate-manager"; APP_PREFIX="dpn-certificate-manager" ;;
+          esac
+
+          # No helm --wait: long-lived watches against the EKS API from this runner are
+          # unreliable ("context deadline exceeded") even when the rollout completes, so
+          # poll readiness with short per-attempt timeouts instead.
+          rollout_wait() { # $1 = deployment name (also the app label and the helm release unless $2 given)
+            local d="$1" rel="${2:-$1}" a
+            for a in 1 2 3 4 5; do
+              if kubectl rollout status "deployment/$d" -n "$NAMESPACE" --timeout=60s; then
+                return 0
+              fi
+              echo "Rollout status attempt $a/5 for $d did not complete within 60s — retrying..."
+              sleep 10
+            done
+            echo "::error::Deployment $d did not report ready after 5 attempts."
+            echo "::group::DEBUG - helm status"
+            helm status "$rel" -n "$NAMESPACE" || true
+            echo "::endgroup::"
+            echo "::group::DEBUG - pod describe (events, scheduling, mounts)"
+            kubectl describe pods -n "$NAMESPACE" -l app="$d" || true
+            echo "::endgroup::"
+            echo "::group::DEBUG - namespace events (most recent 50)"
+            kubectl get events -n "$NAMESPACE" --sort-by='.lastTimestamp' | tail -n 50 || true
+            echo "::endgroup::"
+            return 1
+          }
+
+          REVS=$(printf '%s' "$REVISIONS" | tr -d '[:space:]')
+
+          declare -A TARGET
+          for i in $(seq 2 "$TOTAL_DPN"); do
+            N=$(printf '%02d' "$i")
+            RELEASE="$RELEASE_PREFIX-$N"
+            REV=$(printf '%s' "$REVS" | tr ',' '\n' | sed -n "s/^$N=//p" | head -1)
+            HISTORY=$(helm history "$RELEASE" -n "$NAMESPACE" -o json)
+            if [ -z "$REV" ]; then
+              REV=$(echo "$HISTORY" | jq -r '
+                map(select(.status=="deployed" or .status=="superseded")) | .[-2].revision // empty
+              ')
+              if [ -z "$REV" ]; then
+                echo "::error::$RELEASE has no previous stable revision to roll back to."
+                exit 1
+              fi
+              echo "$RELEASE: no revision given, previous stable = $REV"
+            fi
+            STATUS=$(echo "$HISTORY" | jq -r --arg rev "$REV" '.[] | select(.revision == ($rev|tonumber)) | .status')
+            if [[ "$STATUS" != "deployed" && "$STATUS" != "superseded" ]]; then
+              echo "::error::Rollback blocked: $RELEASE revision $REV has status '${STATUS:-not found}'."
+              exit 1
+            fi
+            echo "$RELEASE -> revision $REV ($STATUS)"
+            TARGET[$N]=$REV
+            helm rollback "$RELEASE" "$REV" -n "$NAMESPACE" --dry-run >/dev/null
+          done
+
+          for i in $(seq 2 "$TOTAL_DPN"); do
+            N=$(printf '%02d' "$i")
+            RELEASE="$RELEASE_PREFIX-$N"
+            echo "================================================="
+            echo " ROLLING BACK $RELEASE TO REVISION ${TARGET[$N]}"
+            echo "================================================="
+            helm rollback "$RELEASE" "${TARGET[$N]}" -n "$NAMESPACE"
+            rollout_wait "$APP_PREFIX-$N" "$RELEASE"
+          done
+
+      - name: Verify
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          case "$COMPONENT" in
+            vault-https) RELEASE_PREFIX="vault-https";            APP_PREFIX="dpn-vault-https" ;;
+            *)           RELEASE_PREFIX="dpn-certificate-manager"; APP_PREFIX="dpn-certificate-manager" ;;
+          esac
+
+          for i in $(seq 2 "$TOTAL_DPN"); do
+            N=$(printf '%02d' "$i")
+            RELEASE="$RELEASE_PREFIX-$N"
+            echo "================================================="
+            echo " $RELEASE"
+            echo "================================================="
+            helm status "$RELEASE" -n "$NAMESPACE" | head -n 6
+            echo "Recent revisions"
+            helm history "$RELEASE" -n "$NAMESPACE" | tail -n 3
+            kubectl get pods -n "$NAMESPACE" -l "app=$APP_PREFIX-$N" -o wide
+          done
